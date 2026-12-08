@@ -1,0 +1,299 @@
+;;;; interop/interop.lisp -- zmtp <-> libzmq interoperability tests
+;;;;
+;;;; Each test starts interop/peer.py (pyzmq, i.e. real libzmq) as a
+;;;; subprocess.  The library under test never links libzmq.
+
+(defpackage #:zmtp-interop
+  (:use #:common-lisp #:fiveam)
+  (:shadowing-import-from #:zmtp #:close))
+
+(in-package #:zmtp-interop)
+
+(def-suite :zmtp-interop :description "Interoperability with libzmq")
+(in-suite :zmtp-interop)
+
+(defparameter *python* "python3")
+
+(defparameter *peer-script*
+  (namestring (asdf:system-relative-pathname "zmtp" "interop/peer.py")))
+
+(defparameter *client-public* "Yne@$w-vo<fVvi]a<NY6T1ed:M$fCG*[IaLV{hID")
+(defparameter *client-secret* "D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%cs")
+(defparameter *server-public* "rq:rM>}U?@Lns47E1%kR.o@n%FcmmsL/@{H8]yf7")
+(defparameter *server-secret* "JTKVSB%%)wK0E.X)V>+}o?pNmC{O&4W4b!Ni{Lh6")
+
+(defun libzmq-available-p ()
+  (ignore-errors
+   (zerop (nth-value 2 (uiop:run-program (list *python* "-c" "import zmq")
+                                         :ignore-error-status t)))))
+
+(defstruct peer process output lines)
+
+(defun start-peer (scenario where &rest args)
+  (let ((process (uiop:launch-program
+                  (list* *python* *peer-script* scenario where (mapcar #'princ-to-string args))
+                  :output :stream :error-output :output)))
+    (make-peer :process process :output (uiop:process-info-output process))))
+
+(defun peer-line (peer)
+  (let ((line (read-line (peer-output peer) nil nil)))
+    (when line (push line (peer-lines peer)))
+    line))
+
+(defun peer-endpoint (peer)
+  "Read lines until the peer announces its bound endpoint."
+  (loop for line = (peer-line peer)
+        while line
+        do (when (uiop:string-prefix-p "ENDPOINT " line)
+             (return (subseq line 9)))
+        finally (error "peer exited before binding: ~{~A~^ | ~}" (reverse (peer-lines peer)))))
+
+(defun finish-peer (peer &key (timeout 20))
+  "Wait for the peer to exit; returns its final status line (\"OK ...\" or \"FAIL ...\")."
+  (let ((deadline (+ (get-universal-time) timeout)))
+    (loop while (and (uiop:process-alive-p (peer-process peer))
+                     (< (get-universal-time) deadline))
+          do (sleep 0.05))
+    (when (uiop:process-alive-p (peer-process peer))
+      (uiop:terminate-process (peer-process peer) :urgent t))
+    (loop while (peer-line peer))
+    (uiop:wait-process (peer-process peer))
+    (or (find-if (lambda (l) (or (uiop:string-prefix-p "OK" l) (uiop:string-prefix-p "FAIL" l)))
+                 (peer-lines peer))
+        (format nil "NO STATUS: ~{~A~^ | ~}" (reverse (peer-lines peer))))))
+
+(defmacro is-ok (peer-form)
+  `(let ((status (finish-peer ,peer-form)))
+     (is (uiop:string-prefix-p "OK" status) "peer: ~A" status)))
+
+(defvar *ctx*)
+
+(defmacro with-ctx (() &body body)
+  `(let ((*ctx* (zmtp:make-context)))
+     (unwind-protect (progn ,@body)
+       (zmtp:context-term *ctx* :timeout 3000))))
+
+(defun sock (type &rest options)
+  (apply #'zmtp:make-socket *ctx* type (append options (list :linger 2000 :rcvtimeo 8000 :sndtimeo 8000))))
+
+(defun ostr (string) (sb-ext:string-to-octets string :external-format :utf-8))
+
+(defun repeat-octet (byte n)
+  (make-array n :element-type '(unsigned-byte 8) :initial-element byte))
+
+(defun lisp-req-check (req n &key (size 10))
+  (dotimes (i n t)
+    (let ((payload (list (ostr (format nil "req-~D" i)) (repeat-octet (mod i 256) size))))
+      (zmtp:send-multipart req payload)
+      (unless (equalp payload (zmtp:recv-multipart req))
+        (return nil)))))
+
+(defun lisp-echo (s n)
+  (dotimes (i n t)
+    (zmtp:send-multipart s (zmtp:recv-multipart s))))
+
+;;; NULL mechanism, request/reply
+
+(test lisp-req-to-libzmq-rep
+  (with-ctx ()
+    (let* ((peer (start-peer "rep-echo" "bind" 20))
+           (req (sock :req)))
+      (zmtp:connect req (peer-endpoint peer))
+      (is-true (lisp-req-check req 20 :size 1000))
+      (is-ok peer))))
+
+(test libzmq-req-to-lisp-rep
+  (with-ctx ()
+    (let* ((rep (sock :rep))
+           (ep (zmtp:bind rep "tcp://127.0.0.1:*"))
+           (peer (start-peer "req-client" ep 20)))
+      (is-true (lisp-echo rep 20))
+      (is-ok peer))))
+
+(test lisp-dealer-to-libzmq-router
+  (with-ctx ()
+    (let* ((peer (start-peer "router-echo" "bind" 10))
+           (dealer (sock :dealer :routing-id "lisp-dealer")))
+      (zmtp:connect dealer (peer-endpoint peer))
+      (dotimes (i 10)
+        (zmtp:send-multipart dealer (list (format nil "m~D" i) (repeat-octet 9 300)))
+        (is (equalp (list (ostr "echo") (ostr (format nil "m~D" i)) (repeat-octet 9 300))
+                    (zmtp:recv-multipart dealer))))
+      (let ((status (finish-peer peer)))
+        (is (uiop:string-prefix-p "OK" status))
+        ;; libzmq saw our Identity property.
+        (is (search (ironclad:byte-array-to-hex-string (ostr "lisp-dealer")) status))))))
+
+(test libzmq-dealer-to-lisp-router
+  (with-ctx ()
+    (let* ((router (sock :router))
+           (ep (zmtp:bind router "tcp://127.0.0.1:*"))
+           (peer (start-peer "dealer-client" ep 10)))
+      (dotimes (i 10)
+        (let ((msg (zmtp:recv-multipart router)))
+          (is (equalp (ostr "py-dealer") (first msg)))
+          (zmtp:send-multipart router (list* (first msg) "echo" (rest msg)))))
+      (is-ok peer))))
+
+;;; Publish/subscribe
+
+(test libzmq-pub-to-lisp-sub
+  (with-ctx ()
+    (let* ((peer (start-peer "pub-server" "bind" 3))
+           (sub (sock :sub :subscribe "B")))
+      (zmtp:connect sub (peer-endpoint peer))
+      (dotimes (i 20)
+        (let ((msg (zmtp:recv-multipart sub)))
+          (is (= 2 (length msg)))
+          (is (uiop:string-prefix-p "B-take" (zmtp::octets-to-string (first msg))))))
+      (is-ok peer))))
+
+(test lisp-pub-to-libzmq-sub
+  ;; libzmq 4.3 sends ZMTP 3.1 SUBSCRIBE commands; zmtp must honour them.
+  (with-ctx ()
+    (let* ((pub (sock :pub))
+           (ep (zmtp:bind pub "tcp://127.0.0.1:*"))
+           (peer (start-peer "sub-client" ep 10)))
+      (loop repeat 600
+            while (uiop:process-alive-p (peer-process peer))
+            do (zmtp:send pub "U-unwanted")
+               (zmtp:send pub "T-wanted")
+               (sleep 0.01))
+      (is-ok peer))))
+
+(test lisp-sub-to-libzmq-xpub
+  (with-ctx ()
+    (let* ((peer (start-peer "xpub-server" "bind"))
+           (sub (sock :sub :subscribe "topic")))
+      (zmtp:connect sub (peer-endpoint peer))
+      (dotimes (i 5)
+        (is (uiop:string-prefix-p "topic" (zmtp:recv-string sub))))
+      (is-ok peer))))
+
+;;; Pipeline with long frames
+
+(test lisp-push-to-libzmq-pull
+  (with-ctx ()
+    (let* ((peer (start-peer "pull-sink" "bind" 300))
+           (push (sock :push)))
+      (zmtp:connect push (peer-endpoint peer))
+      (dotimes (i 300)
+        (zmtp:send push (repeat-octet (mod i 256) (mod (* i 997) 70000))))
+      (is-ok peer))))
+
+(test libzmq-push-to-lisp-pull
+  (with-ctx ()
+    (let* ((pull (sock :pull))
+           (ep (zmtp:bind pull "tcp://127.0.0.1:*"))
+           (peer (start-peer "push-source" ep 300)))
+      (dotimes (i 300)
+        (let ((m (zmtp:recv pull))
+              (expect (mod (* i 997) 70000)))
+          (unless (and (= expect (length m)) (or (zerop expect) (= (aref m 0) (mod i 256))))
+            (fail "message ~D: length ~D, expected ~D" i (length m) expect))))
+      (pass)
+      (is-ok peer))))
+
+;;; PLAIN
+
+(test lisp-plain-client-to-libzmq-server
+  (with-ctx ()
+    (let* ((peer (start-peer "plain-server" "bind" 5))
+           (ep (peer-endpoint peer))
+           (good (sock :req :plain-username "admin" :plain-password "secret")))
+      (zmtp:connect good ep)
+      (is-true (lisp-req-check good 5))
+      (is-ok peer))))
+
+(test lisp-plain-client-rejected-by-libzmq
+  (with-ctx ()
+    (let* ((peer (start-peer "plain-server" "bind" 1))
+           (ep (peer-endpoint peer))
+           (bad (zmtp:make-socket *ctx* :req :plain-username "admin" :plain-password "wrong"
+                                              :rcvtimeo 1500 :linger 0)))
+      (zmtp:connect bad ep)
+      (zmtp:send bad "x")
+      (signals zmtp:again (zmtp:recv bad))
+      (uiop:terminate-process (peer-process peer)))))
+
+(test libzmq-plain-client-to-lisp-server
+  (let ((*ctx* (zmtp:make-context
+                :zap-handler (lambda (req)
+                               (destructuring-bind (user pass) (getf req :credentials)
+                                 (if (and (equalp user (ostr "admin")) (equalp pass (ostr "secret")))
+                                     "200" "400"))))))
+    (unwind-protect
+         (let* ((rep (sock :rep :plain-server t))
+                (ep (zmtp:bind rep "tcp://127.0.0.1:*"))
+                (good (start-peer "plain-client" ep 5 "admin" "secret"))
+                (bad (start-peer "plain-client" ep 1 "admin" "wrong" 1500)))
+           (is-true (lisp-echo rep 5))
+           (is-ok good)
+           (is (uiop:string-prefix-p "FAIL" (finish-peer bad))))
+      (zmtp:context-term *ctx* :timeout 3000))))
+
+;;; CURVE
+
+(test lisp-curve-client-to-libzmq-server
+  (with-ctx ()
+    (let* ((peer (start-peer "curve-server" "bind" 5 *server-secret* *client-public*))
+           (req (sock :req :curve-serverkey *server-public*
+                           :curve-publickey *client-public* :curve-secretkey *client-secret*)))
+      (zmtp:connect req (peer-endpoint peer))
+      (is-true (lisp-req-check req 5 :size 100000))
+      (is-ok peer))))
+
+(test lisp-curve-client-rejected-by-libzmq
+  (with-ctx ()
+    (multiple-value-bind (pub sec) (zmtp:curve-keypair)
+      (let* ((peer (start-peer "curve-server" "bind" 1 *server-secret* *client-public*))
+             (req (zmtp:make-socket *ctx* :req :curve-serverkey *server-public*
+                                                :curve-publickey pub :curve-secretkey sec
+                                                :rcvtimeo 1500 :linger 0)))
+        (zmtp:connect req (peer-endpoint peer))
+        (zmtp:send req "x")
+        (signals zmtp:again (zmtp:recv req))
+        (uiop:terminate-process (peer-process peer))))))
+
+(test libzmq-curve-client-to-lisp-server
+  (let ((*ctx* (zmtp:make-context
+                :zap-handler (lambda (req)
+                               (if (string= *client-public* (zmtp:z85-encode (first (getf req :credentials))))
+                                   "200" "400")))))
+    (unwind-protect
+         (multiple-value-bind (pub sec) (zmtp:curve-keypair)
+           (let* ((rep (sock :rep :curve-server t :curve-secretkey *server-secret*))
+                  (ep (zmtp:bind rep "tcp://127.0.0.1:*"))
+                  (good (start-peer "curve-client" ep 5 *server-public* *client-public* *client-secret*))
+                  (bad (start-peer "curve-client" ep 1 *server-public* pub sec 1500)))
+             (is-true (lisp-echo rep 5))
+             (is-ok good)
+             (is (uiop:string-prefix-p "FAIL" (finish-peer bad)))))
+      (zmtp:context-term *ctx* :timeout 3000))))
+
+;;; Heartbeats
+
+(test libzmq-heartbeats-answered
+  ;; libzmq PINGs every 100 ms and drops the link after 400 ms without traffic;
+  ;; zmtp must answer with PONGs while the application is idle.
+  (with-ctx ()
+    (let* ((peer (start-peer "heartbeat-pair" "bind" 1.5))
+           (pair (sock :pair)))
+      (zmtp:connect pair (peer-endpoint peer))
+      (zmtp:send pair "hello")
+      (is (string= "hello" (zmtp:recv-string pair)))
+      (zmtp:send pair "after-idle")
+      (is-ok peer))))
+
+(test lisp-heartbeats-to-libzmq
+  ;; zmtp sends PINGs; libzmq answers with PONGs, keeping our timeout satisfied.
+  (with-ctx ()
+    (let* ((peer (start-peer "rep-echo" "bind" 2))
+           (req (sock :req :heartbeat-ivl 50 :heartbeat-timeout 300)))
+      (zmtp:connect req (peer-endpoint peer))
+      (is-true (lisp-req-check req 1))
+      (sleep 1)
+      (let ((pipe (first (zmtp::socket-pipes req))))
+        (is-true (zmtp::pipe-connected pipe)))
+      (is-true (lisp-req-check req 1))
+      (is-ok peer))))

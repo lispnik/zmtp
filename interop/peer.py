@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""libzmq peer for zmtp interop tests (driven by interop.lisp).
+
+usage: peer.py SCENARIO WHERE [ARGS...]
+  WHERE is "bind" (bind tcp://127.0.0.1:* and print "ENDPOINT <ep>") or an
+  endpoint to connect to.  The script prints diagnostic lines, then "OK ..."
+  on success or "FAIL ..." on failure, and exits.
+"""
+import sys
+import time
+
+import zmq
+from zmq.auth.thread import ThreadAuthenticator
+import zmq.utils.monitor
+
+SCENARIO, WHERE, ARGS = sys.argv[1], sys.argv[2], sys.argv[3:]
+ctx = zmq.Context()
+
+
+def out(*a):
+    print(*a, flush=True)
+
+
+def fail(msg):
+    out("FAIL", msg)
+    sys.exit(1)
+
+
+def make(kind, **opts):
+    s = ctx.socket(kind)
+    s.setsockopt(zmq.LINGER, 2000)
+    s.setsockopt(zmq.RCVTIMEO, 8000)
+    s.setsockopt(zmq.SNDTIMEO, 8000)
+    for k, v in opts.items():
+        s.setsockopt(getattr(zmq, k), v)
+    return s
+
+
+def attach(s):
+    if WHERE == "bind":
+        s.bind("tcp://127.0.0.1:*")
+        out("ENDPOINT", s.getsockopt_string(zmq.LAST_ENDPOINT))
+    else:
+        s.connect(WHERE)
+
+
+def auth(**kw):
+    a = ThreadAuthenticator(ctx)
+    a.start()
+    if "passwords" in kw:
+        a.configure_plain(domain="*", passwords=kw["passwords"])
+    if "curve" in kw:
+        a.configure_curve_callback(domain="*", credentials_provider=kw["curve"])
+    return a
+
+
+class KeyCheck:
+    def __init__(self, allowed):
+        self.allowed = allowed
+
+    def callback(self, domain, key):
+        return self.allowed is None or key == self.allowed.encode()
+
+
+def echo_rep(s, n):
+    for _ in range(n):
+        msg = s.recv_multipart()
+        s.send_multipart(msg)
+
+
+def req_check(s, n, size=10):
+    for i in range(n):
+        payload = [b"req-%d" % i, bytes([i % 256]) * size]
+        s.send_multipart(payload)
+        try:
+            reply = s.recv_multipart()
+        except zmq.Again:
+            fail("timeout waiting for reply %d" % i)
+        if reply != payload:
+            fail("bad reply %r" % reply[:1])
+
+
+try:
+    if SCENARIO == "rep-echo":
+        s = make(zmq.REP)
+        attach(s)
+        echo_rep(s, int(ARGS[0]))
+        out("OK echoed")
+
+    elif SCENARIO == "req-client":
+        s = make(zmq.REQ)
+        attach(s)
+        req_check(s, int(ARGS[0]), size=300)
+        out("OK requests")
+
+    elif SCENARIO == "router-echo":
+        s = make(zmq.ROUTER)
+        attach(s)
+        ids = set()
+        for _ in range(int(ARGS[0])):
+            msg = s.recv_multipart()
+            ids.add(msg[0])
+            s.send_multipart([msg[0], b"echo"] + msg[1:])
+        out("OK ids", ",".join(sorted(i.hex() for i in ids)))
+
+    elif SCENARIO == "dealer-client":
+        s = make(zmq.DEALER, ROUTING_ID=b"py-dealer")
+        attach(s)
+        for i in range(int(ARGS[0])):
+            s.send_multipart([b"a%d" % i, b"b" * 300])
+            reply = s.recv_multipart()
+            if reply != [b"echo", b"a%d" % i, b"b" * 300]:
+                fail("bad reply %r" % reply[:2])
+        out("OK dealer")
+
+    elif SCENARIO == "pub-server":
+        s = make(zmq.PUB)
+        attach(s)
+        deadline = time.time() + float(ARGS[0])
+        i = 0
+        while time.time() < deadline:
+            s.send(b"A-skip %d" % i)
+            s.send_multipart([b"B-take %d" % i, b"payload"])
+            i += 1
+            time.sleep(0.01)
+        out("OK published", i)
+
+    elif SCENARIO == "sub-client":
+        s = make(zmq.SUB)
+        s.setsockopt(zmq.SUBSCRIBE, b"T")
+        attach(s)
+        for _ in range(int(ARGS[0])):
+            m = s.recv()
+            if not m.startswith(b"T"):
+                fail("unfiltered message %r" % m)
+        out("OK filtered")
+
+    elif SCENARIO == "xpub-server":
+        s = make(zmq.XPUB)
+        attach(s)
+        sub = s.recv()
+        out("SUB", sub.hex())
+        if sub != b"\x01topic":
+            fail("unexpected subscription %r" % sub)
+        for i in range(50):
+            s.send(b"topic %d" % i)
+            s.send(b"other %d" % i)
+            time.sleep(0.01)
+        out("OK xpub")
+
+    elif SCENARIO == "pull-sink":
+        s = make(zmq.PULL)
+        attach(s)
+        n = int(ARGS[0])
+        total = 0
+        for i in range(n):
+            m = s.recv()
+            expect = (i * 997) % 70000
+            if len(m) != expect or (expect and m[0] != i % 256):
+                fail("message %d has length %d, expected %d" % (i, len(m), expect))
+            total += len(m)
+        out("OK received", n, total)
+
+    elif SCENARIO == "push-source":
+        s = make(zmq.PUSH)
+        attach(s)
+        for i in range(int(ARGS[0])):
+            size = (i * 997) % 70000
+            s.send(bytes([i % 256]) * size)
+        time.sleep(0.5)
+        out("OK sent")
+
+    elif SCENARIO == "plain-server":
+        a = auth(passwords={"admin": "secret"})
+        s = make(zmq.REP, PLAIN_SERVER=1)
+        attach(s)
+        try:
+            echo_rep(s, int(ARGS[0]))
+            out("OK plain-server")
+        finally:
+            a.stop()
+
+    elif SCENARIO == "plain-client":
+        s = make(zmq.REQ, PLAIN_USERNAME=ARGS[1].encode(), PLAIN_PASSWORD=ARGS[2].encode())
+        s.setsockopt(zmq.RCVTIMEO, int(ARGS[3]) if len(ARGS) > 3 else 8000)
+        attach(s)
+        req_check(s, int(ARGS[0]))
+        out("OK plain-client")
+
+    elif SCENARIO == "curve-server":
+        allowed = ARGS[2] if len(ARGS) > 2 and ARGS[2] != "any" else None
+        a = auth(curve=KeyCheck(allowed))
+        s = make(zmq.REP, CURVE_SERVER=1, CURVE_SECRETKEY=ARGS[1].encode())
+        attach(s)
+        try:
+            echo_rep(s, int(ARGS[0]))
+            out("OK curve-server")
+        finally:
+            a.stop()
+
+    elif SCENARIO == "curve-client":
+        server_pub, pub, sec = ARGS[1], ARGS[2], ARGS[3]
+        s = make(zmq.REQ, CURVE_SERVERKEY=server_pub.encode(),
+                 CURVE_PUBLICKEY=pub.encode(), CURVE_SECRETKEY=sec.encode())
+        if len(ARGS) > 4:
+            s.setsockopt(zmq.RCVTIMEO, int(ARGS[4]))
+        attach(s)
+        req_check(s, int(ARGS[0]), size=100000)
+        out("OK curve-client")
+
+    elif SCENARIO == "heartbeat-pair":
+        s = make(zmq.PAIR, HEARTBEAT_IVL=100, HEARTBEAT_TIMEOUT=400)
+        mon = s.get_monitor_socket(zmq.EVENT_DISCONNECTED | zmq.EVENT_ACCEPTED | zmq.EVENT_CONNECTED)
+        attach(s)
+        first = s.recv()
+        time.sleep(float(ARGS[0]))      # idle: only heartbeats flow
+        s.send(first)
+        last = s.recv()
+        events = []
+        while mon.poll(100):
+            ev = zmq.utils.monitor.recv_monitor_message(mon)
+            events.append(ev["event"])
+        disconnects = sum(1 for e in events if e == zmq.EVENT_DISCONNECTED)
+        out("EVENTS", events)
+        if disconnects:
+            fail("libzmq dropped the connection %d times" % disconnects)
+        out("OK heartbeat", last.decode())
+
+    else:
+        fail("unknown scenario " + SCENARIO)
+except zmq.Again:
+    fail("timeout")

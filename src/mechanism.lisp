@@ -1,0 +1,402 @@
+;;;; mechanism.lisp -- ZMTP security mechanisms as pure state machines
+;;;;
+;;;; NULL (RFC 23), PLAIN (RFC 24) and CURVE (RFC 25/26), client and server roles.
+;;;; A mechanism never touches the network: MECHANISM-START returns the
+;;;; command bodies to send first, MECHANISM-PROCESS consumes one received
+;;;; command body and returns (values commands-to-send done-p).  Failures are
+;;;; signalled as HANDSHAKE-ERROR, optionally carrying an ERROR command to send.
+;;;;
+;;;; ZAP (RFC 27) is offered as an in-process hook: a function receiving the
+;;;; request as a plist and returning (values status-code user-id metadata).
+
+(in-package #:zmtp)
+
+(defclass mechanism ()
+  ((socket-type :initarg :socket-type :reader mechanism-socket-type)
+   (routing-id :initarg :routing-id :initform nil)
+   (zap-handler :initarg :zap-handler :initform nil)
+   (zap-domain :initarg :zap-domain :initform "")
+   (peer-address :initarg :peer-address :initform "")
+   (peer-metadata :initform nil :accessor mechanism-peer-metadata)
+   (user-id :initform nil :accessor mechanism-user-id)
+   (zap-metadata :initform nil :accessor mechanism-zap-metadata)))
+
+(defgeneric mechanism-name (m))
+(defgeneric mechanism-as-server-p (m))
+(defgeneric mechanism-start (m))
+(defgeneric mechanism-process (m body))
+
+(defgeneric mechanism-encode (m body more command)
+  (:documentation "Transform an outgoing frame after the handshake.
+Returns (values wire-body wire-more wire-command).")
+  (:method ((m mechanism) body more command) (values body more command)))
+
+(defgeneric mechanism-decode (m body more command)
+  (:documentation "Transform an incoming frame after the handshake.
+Returns (values body more command).")
+  (:method ((m mechanism) body more command) (values body more command)))
+
+(defun handshake-fail (fmt &rest args)
+  (error 'handshake-error :message (apply #'format nil fmt args)))
+
+(defun error-command (reason)
+  (let ((r (ascii-octets reason)))
+    (make-command "ERROR" (octets (min 255 (length r))) (subseq r 0 (min 255 (length r))))))
+
+(defun local-metadata (m)
+  (with-slots (socket-type routing-id) m
+    (append (list (cons "Socket-Type" (socket-type-name socket-type)))
+            (when (or (member socket-type '(:req :dealer :router))
+                      (and routing-id (plusp (length routing-id))))
+              (list (cons "Identity" (or routing-id (make-octets 0))))))))
+
+(defun accept-peer-metadata (m data &key (start 0))
+  (let* ((props (decode-metadata data :start start))
+         (type-name (metadata-get props "Socket-Type"))
+         (type (and type-name (socket-type-from-name (octets-ascii type-name)))))
+    (unless type
+      (handshake-fail "Peer did not send a valid Socket-Type"))
+    (unless (compatible-socket-types-p (mechanism-socket-type m) type)
+      (handshake-fail "Incompatible socket types ~A and ~A"
+                      (mechanism-socket-type m) type))
+    (setf (mechanism-peer-metadata m) props)))
+
+(defun check-error-command (body)
+  "If BODY is an ERROR command, signal a handshake failure with its reason."
+  (when (command-name-p body "ERROR")
+    (multiple-value-bind (name data) (parse-command body)
+      (declare (ignore name))
+      (handshake-fail "Peer rejected handshake: ~A"
+                      (if (plusp (length data))
+                          (octets-ascii data :start 1 :end (min (length data) (1+ (aref data 0))))
+                          "")))))
+
+(defun expect-command (body name)
+  (check-error-command body)
+  (unless (command-name-p body name)
+    (handshake-fail "Expected ~A command, got ~S" name
+                    (ignore-errors (nth-value 0 (parse-command body)))))
+  (nth-value 1 (parse-command body)))
+
+(defun zap-authenticate (m mechanism credentials)
+  "Run the ZAP hook, if any.  On rejection signal HANDSHAKE-ERROR carrying an ERROR reply."
+  (with-slots (zap-handler zap-domain peer-address routing-id) m
+    (if (null zap-handler)
+        (setf (mechanism-user-id m) "")
+        (multiple-value-bind (status user-id metadata)
+            (funcall zap-handler
+                     (list :domain zap-domain :address peer-address
+                           :routing-id (or routing-id (make-octets 0))
+                           :mechanism mechanism :credentials credentials))
+          (let ((code (if (integerp status) (format nil "~D" status) (string status))))
+            (unless (string= code "200")
+              (error 'handshake-error
+                     :message (format nil "ZAP rejected ~A peer: ~A" mechanism code)
+                     :reply (error-command code)))
+            (setf (mechanism-user-id m) (or user-id "")
+                  (mechanism-zap-metadata m) metadata))))))
+
+;;; NULL
+
+(defclass null-mechanism (mechanism)
+  ((state :initform :expect-ready)))
+
+(defmethod mechanism-name ((m null-mechanism)) "NULL")
+(defmethod mechanism-as-server-p ((m null-mechanism)) nil)
+
+(defmethod mechanism-start ((m null-mechanism))
+  (list (make-command "READY" (encode-metadata (local-metadata m)))))
+
+(defmethod mechanism-process ((m null-mechanism) body)
+  (with-slots (state zap-handler zap-domain) m
+    (unless (eq state :expect-ready)
+      (handshake-fail "Unexpected command after NULL handshake"))
+    (accept-peer-metadata m (expect-command body "READY"))
+    (when (and zap-handler (plusp (length zap-domain)))
+      (zap-authenticate m "NULL" '()))
+    (setf state :done)
+    (values '() t)))
+
+;;; PLAIN
+
+(defclass plain-client (mechanism)
+  ((username :initarg :username :initform "")
+   (password :initarg :password :initform "")
+   (state :initform :expect-welcome)))
+
+(defclass plain-server (mechanism)
+  ((state :initform :expect-hello)))
+
+(defmethod mechanism-name ((m plain-client)) "PLAIN")
+(defmethod mechanism-name ((m plain-server)) "PLAIN")
+(defmethod mechanism-as-server-p ((m plain-client)) nil)
+(defmethod mechanism-as-server-p ((m plain-server)) t)
+
+(defmethod mechanism-start ((m plain-client))
+  (with-slots (username password) m
+    (let ((u (to-octets username)) (p (to-octets password)))
+      (unless (and (<= (length u) 255) (<= (length p) 255))
+        (error 'invalid-argument :message "PLAIN username/password longer than 255 octets"))
+      (list (make-command "HELLO" (octets (length u)) u (octets (length p)) p)))))
+
+(defmethod mechanism-process ((m plain-client) body)
+  (with-slots (state) m
+    (ecase state
+      (:expect-welcome
+       (expect-command body "WELCOME")
+       (setf state :expect-ready)
+       (values (list (make-command "INITIATE" (encode-metadata (local-metadata m)))) nil))
+      (:expect-ready
+       (accept-peer-metadata m (expect-command body "READY"))
+       (setf state :done)
+       (values '() t))
+      (:done (handshake-fail "Unexpected command after PLAIN handshake")))))
+
+(defmethod mechanism-start ((m plain-server)) '())
+
+(defmethod mechanism-process ((m plain-server) body)
+  (with-slots (state) m
+    (ecase state
+      (:expect-hello
+       (let* ((data (expect-command body "HELLO"))
+              (ulen (if (plusp (length data)) (aref data 0) (handshake-fail "Malformed HELLO")))
+              (ppos (1+ ulen)))
+         (unless (< ppos (length data))
+           (handshake-fail "Malformed HELLO"))
+         (let ((plen (aref data ppos)))
+           (unless (= (length data) (+ ppos 1 plen))
+             (handshake-fail "Malformed HELLO"))
+           (zap-authenticate m "PLAIN" (list (sub-octets data 1 ppos)
+                                             (sub-octets data (1+ ppos)))))
+         (setf state :expect-initiate)
+         (values (list (make-command "WELCOME")) nil)))
+      (:expect-initiate
+       (accept-peer-metadata m (expect-command body "INITIATE"))
+       (setf state :done)
+       (values (list (make-command "READY" (encode-metadata (local-metadata m)))) t))
+      (:done (handshake-fail "Unexpected command after PLAIN handshake")))))
+
+;;; CURVE
+
+(defun nonce (prefix suffix)
+  (concat-octets (ascii-octets prefix) suffix))
+
+(defclass curve-mechanism (mechanism)
+  ((public-key :initarg :public-key)
+   (secret-key :initarg :secret-key)
+   (cn-public :initform nil)
+   (cn-secret :initform nil)
+   (precom :initform nil)
+   (send-nonce :initform 1)
+   (peer-nonce :initform 0)
+   (state :initform nil)))
+
+(defmethod mechanism-name ((m curve-mechanism)) "CURVE")
+
+(defun next-short-nonce (m)
+  (with-slots (send-nonce) m
+    (when (>= send-nonce #xFFFFFFFFFFFFFFFF)
+      (error 'protocol-error :message "CURVE nonce exhausted"))
+    (prog1 (u64be-octets send-nonce)
+      (incf send-nonce))))
+
+(defun make-transient-keys (m)
+  (with-slots (cn-public cn-secret) m
+    (setf cn-secret (random-octets 32)
+          cn-public (x25519-public cn-secret))))
+
+(defclass curve-client (curve-mechanism)
+  ((server-key :initarg :server-key)
+   (cn-server :initform nil)
+   (cookie :initform nil)))
+
+(defclass curve-server (curve-mechanism)
+  ((state :initform :expect-hello)
+   (cookie-key :initform nil)
+   (cn-client :initform nil)))
+
+(defmethod mechanism-as-server-p ((m curve-client)) nil)
+(defmethod mechanism-as-server-p ((m curve-server)) t)
+
+(defmethod mechanism-start ((m curve-client))
+  (with-slots (cn-public cn-secret server-key state) m
+    (make-transient-keys m)
+    (let* ((short (next-short-nonce m))
+           (hello-box (box (make-octets 64) (nonce "CurveZMQHELLO---" short) server-key cn-secret)))
+      (setf state :expect-welcome)
+      (list (make-command "HELLO" (octets 1 0) (make-octets 72) cn-public short hello-box)))))
+
+(defmethod mechanism-process ((m curve-client) body)
+  (with-slots (state cn-secret cn-public cn-server cookie precom server-key
+               public-key secret-key peer-nonce) m
+    (ecase state
+      (:expect-welcome
+       (let ((data (expect-command body "WELCOME")))
+         (unless (= (length data) 160)
+           (handshake-fail "Malformed WELCOME (~D octets)" (length data)))
+         (let ((plain (box-open (sub-octets data 16) (nonce "WELCOME-" (sub-octets data 0 16))
+                                server-key cn-secret)))
+           (unless plain
+             (handshake-fail "Cannot open WELCOME box (wrong server key?)"))
+           (setf cn-server (sub-octets plain 0 32)
+                 cookie (sub-octets plain 32 128)
+                 precom (box-beforenm cn-server cn-secret))
+           (let* ((vouch-nonce (random-octets 16))
+                  (vouch-box (box (concat-octets cn-public server-key)
+                                  (nonce "VOUCH---" vouch-nonce) cn-server secret-key))
+                  (plaintext (concat-octets public-key vouch-nonce vouch-box
+                                            (encode-metadata (local-metadata m))))
+                  (short (next-short-nonce m))
+                  (initiate-box (secretbox plaintext (nonce "CurveZMQINITIATE" short) precom)))
+             (setf state :expect-ready)
+             (values (list (make-command "INITIATE" cookie short initiate-box)) nil)))))
+      (:expect-ready
+       (let ((data (expect-command body "READY")))
+         (unless (>= (length data) (+ 8 16))
+           (handshake-fail "Malformed READY"))
+         (let* ((short (sub-octets data 0 8))
+                (plain (secretbox-open (sub-octets data 8) (nonce "CurveZMQREADY---" short) precom)))
+           (unless plain
+             (handshake-fail "Cannot open READY box"))
+           (setf peer-nonce (u64be short 0))
+           (accept-peer-metadata m plain)
+           (setf state :done
+                 cn-secret nil)
+           (values '() t))))
+      (:done (handshake-fail "Unexpected command after CURVE handshake")))))
+
+(defmethod mechanism-start ((m curve-server))
+  (setf (slot-value m 'state) :expect-hello)
+  '())
+
+(defmethod mechanism-process ((m curve-server) body)
+  (with-slots (state public-key secret-key cn-public cn-secret cn-client cookie-key
+               precom peer-nonce) m
+    (ecase state
+      (:expect-hello
+       (let ((data (expect-command body "HELLO")))
+         (unless (= (length data) 194)
+           (handshake-fail "Malformed HELLO (~D octets)" (length data)))
+         (unless (and (= (aref data 0) 1) (= (aref data 1) 0))
+           (handshake-fail "Unsupported CURVE version ~D.~D" (aref data 0) (aref data 1)))
+         (let* ((client-transient (sub-octets data 74 106))
+                (short (sub-octets data 106 114))
+                (plain (box-open (sub-octets data 114 194) (nonce "CurveZMQHELLO---" short)
+                                 client-transient secret-key)))
+           (unless (and plain (every #'zerop plain))
+             (handshake-fail "Cannot open HELLO box (client has wrong server key?)"))
+           (setf cn-client client-transient
+                 peer-nonce (u64be short 0))
+           (make-transient-keys m)
+           (setf cookie-key (random-octets 32))
+           (let* ((cookie-nonce (random-octets 16))
+                  (cookie-box (secretbox (concat-octets cn-client cn-secret)
+                                         (nonce "COOKIE--" cookie-nonce) cookie-key))
+                  (welcome-nonce (random-octets 16))
+                  (welcome-box (box (concat-octets cn-public cookie-nonce cookie-box)
+                                    (nonce "WELCOME-" welcome-nonce) cn-client secret-key)))
+             (setf state :expect-initiate)
+             (values (list (make-command "WELCOME" welcome-nonce welcome-box)) nil)))))
+      (:expect-initiate
+       (let ((data (expect-command body "INITIATE")))
+         (unless (>= (length data) (+ 96 8 16 128))
+           (handshake-fail "Malformed INITIATE"))
+         (let ((cookie (secretbox-open (sub-octets data 16 96)
+                                       (nonce "COOKIE--" (sub-octets data 0 16)) cookie-key)))
+           (setf cookie-key nil)
+           (unless (and cookie (octets= cookie (concat-octets cn-client cn-secret)))
+             (handshake-fail "Invalid INITIATE cookie"))
+           (setf precom (box-beforenm cn-client cn-secret))
+           (let* ((short (sub-octets data 96 104))
+                  (plain (secretbox-open (sub-octets data 104)
+                                         (nonce "CurveZMQINITIATE" short) precom)))
+             (unless (and plain (>= (length plain) 128))
+               (handshake-fail "Cannot open INITIATE box"))
+             (let* ((client-key (sub-octets plain 0 32))
+                    (vouch (box-open (sub-octets plain 48 128)
+                                     (nonce "VOUCH---" (sub-octets plain 32 48))
+                                     client-key cn-secret)))
+               (unless (and vouch (octets= vouch (concat-octets cn-client public-key)))
+                 (handshake-fail "Invalid INITIATE vouch"))
+               (setf peer-nonce (u64be short 0))
+               (zap-authenticate m "CURVE" (list client-key))
+               (accept-peer-metadata m plain :start 128)
+               (let* ((ready-short (next-short-nonce m))
+                      (ready-box (secretbox (encode-metadata (local-metadata m))
+                                            (nonce "CurveZMQREADY---" ready-short) precom)))
+                 (setf state :done
+                       cn-secret nil)
+                 (values (list (make-command "READY" ready-short ready-box)) t)))))))
+      (:done (handshake-fail "Unexpected command after CURVE handshake")))))
+
+(defun curve-message-prefixes (m)
+  "Returns (values encode-prefix decode-prefix)."
+  (if (typep m 'curve-server)
+      (values "CurveZMQMESSAGES" "CurveZMQMESSAGEC")
+      (values "CurveZMQMESSAGEC" "CurveZMQMESSAGES")))
+
+(defparameter +message-command-name+ (ascii-octets "MESSAGE"))
+
+(defmethod mechanism-encode ((m curve-mechanism) body more command)
+  (let* ((short (next-short-nonce m))
+         (plain (make-octets (1+ (length body)))))
+    (setf (aref plain 0) (logior (if more 1 0) (if command 2 0)))
+    (replace plain body :start1 1)
+    (values (make-command "MESSAGE" short
+                          (secretbox plain (nonce (curve-message-prefixes m) short)
+                                     (slot-value m 'precom)))
+            nil nil)))
+
+(defmethod mechanism-decode ((m curve-mechanism) body more command)
+  (declare (ignore more command))
+  (unless (and (command-name-p body "MESSAGE") (>= (length body) (+ 8 8 16 1)))
+    (error 'protocol-error :message "Expected CURVE MESSAGE"))
+  (with-slots (peer-nonce precom) m
+    (let ((n (u64be body 8)))
+      (unless (> n peer-nonce)
+        (error 'protocol-error :message "CURVE nonce replay or reordering"))
+      (let ((plain (secretbox-open (sub-octets body 16)
+                                   (nonce (nth-value 1 (curve-message-prefixes m)) (sub-octets body 8 16))
+                                   precom)))
+        (unless plain
+          (error 'protocol-error :message "CURVE MESSAGE failed authentication"))
+        (setf peer-nonce n)
+        (let ((flags (aref plain 0)))
+          (unless (zerop (logand flags #xFC))
+            (error 'protocol-error :message "Reserved CURVE message flags set"))
+          (values (sub-octets plain 1) (logtest flags 1) (logtest flags 2)))))))
+
+;;; Construction from socket options
+
+(defun key-octets (key name)
+  (cond ((null key) (error 'invalid-argument :message (format nil "CURVE option ~A not set" name)))
+        ((and (stringp key) (= (length key) 40)) (z85-decode key))
+        ((= (length key) 32) (to-octets key))
+        (t (error 'invalid-argument :message (format nil "Bad CURVE key for ~A" name)))))
+
+(defun make-mechanism (options &key socket-type routing-id zap-handler peer-address)
+  "OPTIONS is a function of one keyword returning the socket option value."
+  (let ((common (list :socket-type socket-type :routing-id routing-id
+                      :zap-handler zap-handler :peer-address (or peer-address "")
+                      :zap-domain (or (funcall options :zap-domain) ""))))
+    (cond ((funcall options :curve-server)
+           (let ((secret (key-octets (funcall options :curve-secretkey) :curve-secretkey)))
+             (apply #'make-instance 'curve-server
+                    :secret-key secret :public-key (x25519-public secret) common)))
+          ((funcall options :curve-serverkey)
+           (let ((secret (key-octets (funcall options :curve-secretkey) :curve-secretkey)))
+             (apply #'make-instance 'curve-client
+                    :server-key (key-octets (funcall options :curve-serverkey) :curve-serverkey)
+                    :secret-key secret
+                    :public-key (if (funcall options :curve-publickey)
+                                    (key-octets (funcall options :curve-publickey) :curve-publickey)
+                                    (x25519-public secret))
+                    common)))
+          ((funcall options :plain-server)
+           (apply #'make-instance 'plain-server common))
+          ((funcall options :plain-username)
+           (apply #'make-instance 'plain-client
+                  :username (funcall options :plain-username)
+                  :password (or (funcall options :plain-password) "")
+                  common))
+          (t (apply #'make-instance 'null-mechanism common)))))

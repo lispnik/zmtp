@@ -1,0 +1,313 @@
+;;;; socket.lisp -- contexts, sockets, options, pipe lifecycle, blocking send/recv
+
+(in-package #:zmtp)
+
+;;; Context
+
+(defclass context ()
+  ((mutex :initform (sb-thread:make-mutex :name "zmtp context") :reader context-mutex)
+   (sockets :initform '() :accessor context-sockets)
+   (inproc-binds :initform (make-hash-table :test #'equal) :reader context-inproc-binds)
+   (inproc-pending :initform (make-hash-table :test #'equal) :reader context-inproc-pending)
+   (terminated :initform nil :accessor context-terminated)
+   (zap-handler :initarg :zap-handler :initform nil :accessor context-zap-handler
+                :documentation "ZAP hook: (lambda (request-plist)) -> (values status user-id metadata).")
+   (threads :initform '() :accessor context-threads)))
+
+(defun make-context (&key zap-handler)
+  (make-instance 'context :zap-handler zap-handler))
+
+(defun context-spawn (ctx name fn)
+  "Start a background thread tracked by CTX so CONTEXT-TERM can join it."
+  (let ((thread (spawn name (lambda () (with-ignored-errors (name) (funcall fn))))))
+    (sb-thread:with-mutex ((context-mutex ctx))
+      (setf (context-threads ctx)
+            (cons thread (delete-if-not #'sb-thread:thread-alive-p (context-threads ctx)))))
+    thread))
+
+;;; Socket
+
+(defparameter +default-options+
+  '(:sndhwm 1000 :rcvhwm 1000 :linger -1 :rcvtimeo -1 :sndtimeo -1
+    :routing-id nil :reconnect-ivl 100 :reconnect-ivl-max 0
+    :heartbeat-ivl 0 :heartbeat-timeout nil :heartbeat-ttl 0 :handshake-ivl 30000
+    :maxmsgsize -1 :router-mandatory nil :xpub-verbose nil
+    :plain-server nil :plain-username nil :plain-password nil
+    :curve-server nil :curve-publickey nil :curve-secretkey nil :curve-serverkey nil
+    :zap-domain ""))
+
+(defclass socket ()
+  ((context :initarg :context :reader socket-context)
+   (type :initarg :type :reader socket-type)
+   (sig :initform (make-signaler "socket") :reader socket-sig)
+   (pipes :initform '() :accessor socket-pipes)
+   (options :initform (make-hash-table :test #'eq :synchronized t) :reader socket-options)
+   (closed :initform nil :accessor socket-closed-p)
+   (terminated :initform nil :accessor socket-terminated)
+   (send-buffer :initform '() :accessor socket-send-buffer)
+   (recv-pending :initform '() :accessor socket-recv-pending)
+   (rcvmore :initform nil :accessor socket-rcvmore)
+   (endpoints :initform '() :accessor socket-endpoints)
+   (last-endpoint :initform nil :accessor socket-last-endpoint)
+   (in-cursor :initform 0 :accessor socket-in-cursor)
+   (out-cursor :initform 0 :accessor socket-out-cursor)))
+
+(defmethod print-object ((s socket) stream)
+  (print-unreadable-object (s stream :type t :identity t)
+    (format stream "~A~@[ closed~]" (socket-type s) (socket-closed-p s))))
+
+(defun opt (s key)
+  (multiple-value-bind (v found) (gethash key (socket-options s))
+    (if found v (getf +default-options+ key))))
+
+(defgeneric socket-class-for-type (type))
+
+(defun make-socket (context type &rest options)
+  "Create a socket of TYPE (:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull).
+OPTIONS is a plist of socket options, e.g. :sndhwm 100 :subscribe \"\"."
+  (when (context-terminated context)
+    (zerror 'terminated "Context terminated"))
+  (let ((s (make-instance (socket-class-for-type type) :context context :type type)))
+    (loop for (k v) on options by #'cddr
+          do (setf (socket-option s k) v))
+    (sb-thread:with-mutex ((context-mutex context))
+      (push s (context-sockets context)))
+    s))
+
+(defun check-socket (s)
+  (when (socket-closed-p s)
+    (zerror 'socket-closed "Socket is closed"))
+  (when (socket-terminated s)
+    (zerror 'terminated "Context terminated")))
+
+(defmacro with-socket-lock ((s) &body body)
+  `(with-signaler-locked ((socket-sig ,s)) ,@body))
+
+;;; Pattern protocol (implemented in patterns.lisp)
+
+(defgeneric xattach (s pipe) (:method (s pipe) (declare (ignore s pipe)) t))
+(defgeneric xpipe-ready (s pipe) (:method (s pipe) (declare (ignore s pipe)) t))
+(defgeneric xpipe-lost (s pipe) (:method (s pipe) (declare (ignore s pipe)) nil))
+(defgeneric xhiccup (s pipe) (:method (s pipe) (declare (ignore s pipe)) nil))
+(defgeneric xdetach (s pipe) (:method (s pipe) (declare (ignore s pipe)) nil))
+(defgeneric xsend (s msg))
+(defgeneric xrecv (s))
+(defgeneric xhas-in (s))
+(defgeneric xhas-out (s))
+(defgeneric xsetsockopt (s key value)
+  (:method (s key value) (declare (ignore s key value)) nil))
+
+;;; Options
+
+(defun socket-option (s key)
+  (case key
+    (:type (socket-type s))
+    (:last-endpoint (socket-last-endpoint s))
+    (:rcvmore (socket-rcvmore s))
+    (:events (with-socket-lock (s)
+               (append (and (xhas-in s) '(:pollin)) (and (xhas-out s) '(:pollout)))))
+    (t (when (eq (getf +default-options+ key :missing) :missing)
+         (zerror 'invalid-argument "Unknown socket option ~S" key))
+       (with-socket-lock (s) (opt s key)))))
+
+(defun (setf socket-option) (value s key)
+  (case key
+    (:subscribe (subscribe s value))
+    (:unsubscribe (unsubscribe s value))
+    (t
+     (when (eq (getf +default-options+ key :missing) :missing)
+       (zerror 'invalid-argument "Unknown socket option ~S" key))
+     (when (member key '(:curve-publickey :curve-secretkey :curve-serverkey))
+       (when value (key-octets value key)))
+     (with-socket-lock (s)
+       (setf (gethash key (socket-options s))
+             (if (eq key :routing-id) (and value (to-octets value)) value))
+       (xsetsockopt s key value))))
+  value)
+
+;;; Pipe lifecycle
+
+(defun socket-make-pipe (s other-signal)
+  "A pipe whose far end is served by something firing/waiting on OTHER-SIGNAL."
+  (make-pipe :in (make-mqueue :hwm (opt s :rcvhwm) :reader-signal (socket-sig s)
+                              :writer-signal other-signal)
+             :out (make-mqueue :hwm (opt s :sndhwm) :reader-signal other-signal
+                               :writer-signal (socket-sig s))))
+
+(defun %remove-pipe (s pipe)
+  (setf (socket-pipes s) (delete pipe (socket-pipes s) :test #'eq))
+  (xdetach s pipe))
+
+(defun socket-attach-pipe (s pipe)
+  "Add PIPE to S.  Returns T, or NIL if the socket refuses it."
+  (with-socket-lock (s)
+    (when (or (socket-closed-p s) (socket-terminated s))
+      (return-from socket-attach-pipe nil))
+    (setf (socket-pipes s) (append (socket-pipes s) (list pipe)))
+    (if (xattach s pipe)
+        (progn (notify (socket-sig s)) t)
+        (progn (setf (socket-pipes s) (delete pipe (socket-pipes s) :test #'eq)) nil))))
+
+(defun socket-pipe-ready (s pipe metadata &key reconnect)
+  "Peer handshake for PIPE completed.  Returns T, or NIL if the socket rejects the peer."
+  (with-socket-lock (s)
+    (when (or (socket-closed-p s) (pipe-terminated pipe))
+      (return-from socket-pipe-ready nil))
+    (setf (pipe-peer-metadata pipe) metadata
+          (pipe-connected pipe) t)
+    (cond ((xpipe-ready s pipe)
+           (when reconnect (xhiccup s pipe))
+           (notify (socket-sig s))
+           t)
+          (t (setf (pipe-connected pipe) nil)
+             nil))))
+
+(defun socket-pipe-lost (s pipe)
+  "The connection behind a persistent (connect-side) pipe dropped."
+  (with-socket-lock (s)
+    (when (pipe-connected pipe)
+      (setf (pipe-connected pipe) nil)
+      (xpipe-lost s pipe))
+    (notify (socket-sig s))))
+
+(defun socket-terminate-pipe (s pipe)
+  "PIPE will carry no more traffic; it is removed once its inbound queue is drained."
+  (with-socket-lock (s)
+    (unless (pipe-terminated pipe)
+      (setf (pipe-terminated pipe) t)
+      (when (pipe-connected pipe)
+        (setf (pipe-connected pipe) nil)
+        (xpipe-lost s pipe))
+      (mqueue-clear (pipe-out pipe))
+      (when (member pipe (socket-pipes s))
+        (when (mqueue-empty-p (pipe-in pipe))
+          (%remove-pipe s pipe))))
+    (notify (socket-sig s))))
+
+(defun reap-pipes (s)
+  (dolist (p (socket-pipes s))
+    (when (pipe-dead-p p)
+      (%remove-pipe s p))))
+
+;;; Waiting
+
+(defun socket-wait (s fn dontwait timeout-ms)
+  "With S locked, call FN until it returns non-NIL; honour DONTWAIT/timeouts/termination."
+  (let* ((deadline (if dontwait (now-ms) (deadline-after timeout-ms)))
+         (result (signaler-wait (socket-sig s)
+                                (lambda ()
+                                  (if (or (socket-terminated s) (socket-closed-p s))
+                                      :stop
+                                      (funcall fn)))
+                                deadline)))
+    (cond ((eq result :stop)
+           (if (socket-closed-p s)
+               (zerror 'socket-closed "Socket closed while waiting")
+               (zerror 'terminated "Context terminated")))
+          ((null result) (zerror 'again "Resource temporarily unavailable"))
+          (t result))))
+
+;;; Core send / recv
+
+(defun send (s data &key more dontwait)
+  "Send one frame.  DATA is an octet vector, string (UTF-8) or NIL.  With MORE the
+frame is held until the final frame of the message is sent.  Signals AGAIN when
+the message cannot be queued (DONTWAIT, or :sndtimeo expired); the final frame
+can then be retried."
+  (let ((frame (to-octets data)))
+    (with-socket-lock (s)
+      (check-socket s)
+      (if more
+          (push frame (socket-send-buffer s))
+          (let ((msg (reverse (cons frame (socket-send-buffer s)))))
+            (socket-wait s (lambda () (xsend s msg)) dontwait (opt s :sndtimeo))
+            (setf (socket-send-buffer s) '())))
+      t)))
+
+(defun recv (s &key dontwait)
+  "Receive one frame.  Returns (values octets more-p)."
+  (with-socket-lock (s)
+    (check-socket s)
+    (unless (socket-recv-pending s)
+      (setf (socket-recv-pending s)
+            (socket-wait s (lambda () (xrecv s)) dontwait (opt s :rcvtimeo))))
+    (let ((frame (pop (socket-recv-pending s))))
+      (setf (socket-rcvmore s) (and (socket-recv-pending s) t))
+      (values frame (socket-rcvmore s)))))
+
+;;; Endpoints (listeners, sessions, inproc links) -- see transport.lisp
+
+(defgeneric endpoint-stop (endpoint)
+  (:documentation "Stop accepting/connecting and tear down connections."))
+
+(defgeneric endpoint-name (endpoint))
+
+;;; Close
+
+(defun close (s &key (linger nil linger-p))
+  "Close S.  Outbound messages already queued to connected peers are flushed for up to
+LINGER ms (default: the :linger option; -1 waits as long as those peers stay connected)."
+  (let ((endpoints nil)
+        (linger (if linger-p linger (opt s :linger))))
+    (with-socket-lock (s)
+      (when (socket-closed-p s)
+        (return-from close nil))
+      ;; Flush: wait until every connected pipe's outbound queue is empty.
+      (unless (eql linger 0)
+        (signaler-wait (socket-sig s)
+                       (lambda ()
+                         (every (lambda (p)
+                                  (or (pipe-terminated p) (not (pipe-connected p))
+                                      (and (mqueue-empty-p (pipe-out p))
+                                           (zerop (pipe-in-flight p)))))
+                                (socket-pipes s)))
+                       (deadline-after linger)))
+      (setf (socket-closed-p s) t
+            endpoints (socket-endpoints s)
+            (socket-endpoints s) '())
+      (notify (socket-sig s)))
+    (dolist (ep endpoints)
+      (with-ignored-errors ("endpoint-stop") (endpoint-stop ep)))
+    (with-socket-lock (s)
+      (dolist (p (socket-pipes s))
+        (setf (pipe-terminated p) t))
+      (setf (socket-pipes s) '()))
+    (let ((ctx (socket-context s)))
+      (sb-thread:with-mutex ((context-mutex ctx))
+        (setf (context-sockets ctx) (delete s (context-sockets ctx)))
+        (maphash (lambda (k v) (when (eq v s) (remhash k (context-inproc-binds ctx))))
+                 (context-inproc-binds ctx))))
+    t))
+
+(defmacro with-socket ((var context type &rest options) &body body)
+  `(let ((,var (make-socket ,context ,type ,@options)))
+     (unwind-protect (progn ,@body)
+       (close ,var))))
+
+;;; Context termination
+
+(defun context-term (ctx &key (timeout 5000))
+  "Terminate CTX: blocking calls on its sockets signal TERMINATED, all sockets are
+closed (honouring linger) and background threads are joined for up to TIMEOUT ms."
+  (let (sockets)
+    (sb-thread:with-mutex ((context-mutex ctx))
+      (setf (context-terminated ctx) t
+            sockets (copy-list (context-sockets ctx))))
+    (dolist (s sockets)
+      (with-socket-lock (s)
+        (setf (socket-terminated s) t)
+        (notify (socket-sig s))))
+    (dolist (s sockets)
+      (with-ignored-errors ("close on term") (close s)))
+    (let ((deadline (+ (now-ms) timeout)))
+      (dolist (thread (sb-thread:with-mutex ((context-mutex ctx)) (context-threads ctx)))
+        (unless (eq thread sb-thread:*current-thread*)
+          (let ((remaining (- deadline (now-ms))))
+            (when (plusp remaining)
+              (sb-thread:join-thread thread :default nil :timeout (/ remaining 1000.0)))))))
+    t))
+
+(defmacro with-context ((var &rest args) &body body)
+  `(let ((,var (make-context ,@args)))
+     (unwind-protect (progn ,@body)
+       (context-term ,var))))

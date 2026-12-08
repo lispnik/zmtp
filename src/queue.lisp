@@ -1,0 +1,93 @@
+;;;; queue.lisp -- bounded message queues and pipes
+;;;;
+;;;; A message is a list of frames (octet vectors); queues hold whole messages,
+;;;; so multipart delivery is atomic.  Each queue knows which signaler to fire
+;;;; when an item arrives (its reader) and when space frees up (its writer).
+
+(in-package #:zmtp)
+
+(defstruct (mqueue (:constructor make-mqueue (&key (hwm 1000) reader-signal writer-signal)))
+  (mutex (sb-thread:make-mutex :name "zmtp queue"))
+  (head '() :type list)
+  (tail '() :type list)
+  (count 0 :type fixnum)
+  (hwm 1000 :type fixnum)
+  (reader-signal nil)
+  (writer-signal nil))
+
+(defun mqueue-full-p (q)
+  (let ((hwm (mqueue-hwm q)))
+    (and (plusp hwm) (>= (mqueue-count q) hwm))))
+
+(defun mqueue-empty-p (q)
+  (zerop (mqueue-count q)))
+
+(defun mqueue-push (q item &key force)
+  "Append ITEM unless the queue is at its high-water mark (FORCE ignores it).
+Returns T if queued."
+  (let ((pushed nil))
+    (sb-thread:with-mutex ((mqueue-mutex q))
+      (when (or force (not (mqueue-full-p q)))
+        (let ((cell (list item)))
+          (if (mqueue-head q)
+              (setf (cdr (mqueue-tail q)) cell)
+              (setf (mqueue-head q) cell))
+          (setf (mqueue-tail q) cell)
+          (incf (mqueue-count q))
+          (setf pushed t))))
+    (when pushed
+      (notify (mqueue-reader-signal q)))
+    pushed))
+
+(defun mqueue-pop (q)
+  "Returns (values item t) or (values nil nil) if empty."
+  (let (item found wake-writer)
+    (sb-thread:with-mutex ((mqueue-mutex q))
+      (when (mqueue-head q)
+        (let ((was-full (mqueue-full-p q)))
+          (setf item (pop (mqueue-head q))
+                found t)
+          (decf (mqueue-count q))
+          (when (null (mqueue-head q))
+            (setf (mqueue-tail q) nil))
+          (setf wake-writer (or was-full (zerop (mqueue-count q)))))))
+    (when wake-writer
+      (notify (mqueue-writer-signal q)))
+    (values item found)))
+
+(defun mqueue-peek (q)
+  (sb-thread:with-mutex ((mqueue-mutex q))
+    (values (car (mqueue-head q)) (and (mqueue-head q) t))))
+
+(defun mqueue-clear (q)
+  (sb-thread:with-mutex ((mqueue-mutex q))
+    (setf (mqueue-head q) nil (mqueue-tail q) nil (mqueue-count q) 0))
+  (notify (mqueue-writer-signal q)))
+
+;;; Pipes
+;;;
+;;; A pipe is the socket's view of one peer: IN carries messages from the
+;;; peer, OUT carries messages to it.  For TCP/IPC the other end is an engine;
+;;; for inproc it is the peer socket's own pipe with the two queues crossed.
+
+(defstruct pipe
+  (in nil)
+  (out nil)
+  (routing-id nil)
+  (peer-metadata nil)
+  (connected nil)          ; peer handshake complete (or inproc)
+  (terminated nil)         ; no more traffic; removed once IN drains
+  (owner nil)              ; session / engine / inproc peer pipe, for teardown
+  (subscriptions '())      ; PUB/XPUB: alist (topic . count) requested by this peer
+  (in-flight 0 :type fixnum) ; messages popped by an engine writer but not yet flushed
+  (endpoint nil))
+
+(defun pipe-writable-p (pipe)
+  (and (not (pipe-terminated pipe))
+       (not (mqueue-full-p (pipe-out pipe)))))
+
+(defun pipe-readable-p (pipe)
+  (not (mqueue-empty-p (pipe-in pipe))))
+
+(defun pipe-dead-p (pipe)
+  (and (pipe-terminated pipe) (mqueue-empty-p (pipe-in pipe))))

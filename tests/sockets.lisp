@@ -1,0 +1,517 @@
+;;;; tests/sockets.lisp -- Lisp<->Lisp integration over inproc, ipc and tcp
+
+(in-package #:zmtp-tests)
+
+(def-suite :zmtp/sockets :in :zmtp)
+(in-suite :zmtp/sockets)
+
+(defvar *ctx*)
+
+(defmacro with-ctx (() &body body)
+  `(let ((*ctx* (make-context)))
+     (unwind-protect (progn ,@body)
+       (context-term *ctx* :timeout 3000))))
+
+(defun sock (type &rest options)
+  "Test sockets never linger and never block for more than 5 s."
+  (apply #'make-socket *ctx* type
+         (append options (list :linger 0 :rcvtimeo 5000 :sndtimeo 5000))))
+
+(defvar *counter* 0)
+
+(defun fresh-endpoint (transport)
+  (ecase transport
+    (:tcp "tcp://127.0.0.1:*")
+    (:ipc (format nil "ipc:///tmp/zmtp-test-~D-~D.sock" (sb-posix:getpid) (incf *counter*)))
+    (:inproc (format nil "inproc://test-~D" (incf *counter*)))))
+
+(defun bind-fresh (s transport)
+  (bind s (fresh-endpoint transport)))
+
+(defparameter *transports* '(:inproc :ipc :tcp))
+
+(defmacro do-transports ((var) &body body)
+  `(dolist (,var *transports*)
+     (with-ctx () ,@body)))
+
+(defun wait-until (fn &key (timeout 3000))
+  (let ((deadline (+ (zmtp::now-ms) timeout)))
+    (loop (when (funcall fn) (return t))
+          (when (> (zmtp::now-ms) deadline) (return nil))
+          (sleep 0.01))))
+
+(defun settle () (sleep 0.15))
+
+(defun drain (s)
+  "Discard everything that arrives within a short quiet period."
+  (settle)
+  (loop while (ignore-errors (recv s :dontwait t))))
+
+;;; Basic patterns over every transport
+
+(test pair-all-transports
+  (do-transports (tr)
+    (let* ((a (sock :pair)) (b (sock :pair)))
+      (connect b (bind-fresh a tr))
+      (send a "ping")
+      (is (string= "ping" (recv-string b)))
+      (send b "pong")
+      (is (string= "pong" (recv-string a))))))
+
+(test multipart-all-transports
+  (do-transports (tr)
+    (let* ((a (sock :pair)) (b (sock :pair)))
+      (connect b (bind-fresh a tr))
+      (send-multipart a (list "one" (str "") (make-array 70000 :element-type '(unsigned-byte 8) :initial-element 7) "four"))
+      (let ((frames (recv-multipart b)))
+        (is (= 4 (length frames)))
+        (is (equalp (str "one") (first frames)))
+        (is (= 0 (length (second frames))))
+        (is (= 70000 (length (third frames))))
+        (is (every (lambda (x) (= x 7)) (third frames)))
+        (is (equalp (str "four") (fourth frames)))))))
+
+(test req-rep-all-transports
+  (do-transports (tr)
+    (let* ((rep (sock :rep)) (req (sock :req)))
+      (connect req (bind-fresh rep tr))
+      (dotimes (i 5)
+        (send req (format nil "req ~D" i))
+        (is (string= (format nil "req ~D" i) (recv-string rep)))
+        (send rep (format nil "rep ~D" i))
+        (is (string= (format nil "rep ~D" i) (recv-string req)))))))
+
+(test req-rep-state-machine
+  (with-ctx ()
+    (let* ((rep (sock :rep)) (req (sock :req)))
+      (connect req (bind-fresh rep :inproc))
+      (signals zmtp:fsm-error (recv req))
+      (signals zmtp:fsm-error (send rep "x"))
+      (send req "a")
+      (signals zmtp:fsm-error (send req "b"))
+      (is (string= "a" (recv-string rep)))
+      (signals zmtp:fsm-error (recv rep))
+      (send rep "c")
+      (is (string= "c" (recv-string req))))))
+
+(test push-pull-load-balances
+  (do-transports (tr)
+    (let* ((push (sock :push)) (pull1 (sock :pull)) (pull2 (sock :pull))
+           (ep (bind-fresh push tr)))
+      (connect pull1 ep)
+      (connect pull2 ep)
+      (is (wait-until (lambda () (= 2 (count-if #'zmtp::pipe-connected (zmtp::socket-pipes push))))))
+      (dotimes (i 10) (send push (format nil "~D" i)))
+      (let ((got1 (loop repeat 5 collect (recv-string pull1)))
+            (got2 (loop repeat 5 collect (recv-string pull2))))
+        ;; Strict alternation; which peer gets the first message depends on accept order.
+        (is (equal '(("0" "2" "4" "6" "8") ("1" "3" "5" "7" "9"))
+                   (sort (list (sort (copy-list got1) #'string<) (sort (copy-list got2) #'string<))
+                         #'string< :key #'first)))))))
+
+(test pull-fair-queues
+  (with-ctx ()
+    (let* ((pull (sock :pull)) (ep (bind-fresh pull :inproc))
+           (p1 (sock :push)) (p2 (sock :push)))
+      (connect p1 ep) (connect p2 ep)
+      (dotimes (i 3) (send p1 "a") (send p2 "b"))
+      (let ((got (loop repeat 6 collect (recv-string pull))))
+        (is (equal '("a" "b" "a" "b" "a" "b") got))))))
+
+(test dealer-router-all-transports
+  (do-transports (tr)
+    (let* ((router (sock :router)) (dealer (sock :dealer :routing-id "dealer-7")))
+      (connect dealer (bind-fresh router tr))
+      (send-multipart dealer (list "hello" "world"))
+      (let ((msg (recv-multipart router)))
+        (is (equalp (list (str "dealer-7") (str "hello") (str "world")) msg))
+        (send-multipart router (list (first msg) "reply"))
+        (is (equalp (list (str "reply")) (recv-multipart dealer)))))))
+
+(test router-generated-ids-and-req-envelope
+  (with-ctx ()
+    (let* ((router (sock :router)) (ep (bind-fresh router :tcp))
+           (r1 (sock :req)) (r2 (sock :req)))
+      (connect r1 ep) (connect r2 ep)
+      (send r1 "from1")
+      (send r2 "from2")
+      (let ((m1 (recv-multipart router)) (m2 (recv-multipart router)))
+        (dolist (m (list m1 m2))
+          (is (= 3 (length m)))
+          (is (= 5 (length (first m))))
+          (is (= 0 (aref (first m) 0)))
+          (is (= 0 (length (second m)))))
+        (is (not (equalp (first m1) (first m2))))
+        (dolist (m (list m1 m2))
+          (send-multipart router (list (first m) "" (concatenate 'string "re:" (zmtp::octets-to-string (third m))))))
+        (is (string= "re:from1" (recv-string r1)))
+        (is (string= "re:from2" (recv-string r2)))))))
+
+(test router-mandatory
+  (with-ctx ()
+    (let ((router (sock :router)))
+      (send-multipart router (list "nobody" "x"))       ; silently dropped
+      (setf (socket-option router :router-mandatory) t)
+      (signals zmtp:host-unreachable (send-multipart router (list "nobody" "x"))))))
+
+(test router-rejects-duplicate-identity
+  (with-ctx ()
+    (let* ((router (sock :router)) (ep (bind-fresh router :tcp))
+           (d1 (sock :dealer :routing-id "same")) (d2 (sock :dealer :routing-id "same")))
+      (connect d1 ep)
+      (send d1 "first")
+      (is (equalp (list (str "same") (str "first")) (recv-multipart router)))
+      (connect d2 ep)
+      (send d2 "second")
+      (settle)
+      (send-multipart router (list "same" "to-first"))
+      (is (string= "to-first" (recv-string d1)))
+      (signals zmtp:again (recv router :dontwait t)))))
+
+(test pub-sub-filtering-all-transports
+  (do-transports (tr)
+    (let* ((pub (sock :pub)) (sub (sock :sub :subscribe "weather")))
+      (connect sub (bind-fresh pub tr))
+      (is (wait-until (lambda ()
+                        (send pub "weather.probe")
+                        (ignore-errors (recv sub :dontwait t)))))
+      (drain sub)
+      (send pub "sports: no")
+      (send-multipart pub (list "weather.austin" "sunny"))
+      (is (equalp (list (str "weather.austin") (str "sunny")) (recv-multipart sub)))
+      (signals zmtp:again (recv sub :dontwait t))
+      (unsubscribe sub "weather")
+      (settle)
+      (send pub "weather.later")
+      (settle)
+      (signals zmtp:again (recv sub :dontwait t)))))
+
+(test pub-sub-multiple-subscribers
+  (with-ctx ()
+    (let* ((pub (sock :pub)) (ep (bind-fresh pub :tcp))
+           (all (sock :sub :subscribe "")) (some (sock :sub :subscribe "b")))
+      (connect all ep) (connect some ep)
+      (is (wait-until (lambda () (send pub "b-probe") (ignore-errors (recv some :dontwait t)))))
+      (drain all) (drain some)
+      (is (= 2 (length (zmtp::socket-pipes pub))))
+      (send pub "a1") (send pub "b1")
+      (is (string= "a1" (recv-string all)))
+      (is (string= "b1" (recv-string all)))
+      (is (string= "b1" (recv-string some)))
+      (signals zmtp:again (recv some :dontwait t)))))
+
+(test xpub-xsub-subscription-forwarding
+  (with-ctx ()
+    (let* ((xpub (sock :xpub)) (ep (bind-fresh xpub :tcp))
+           (s1 (sock :sub)) (s2 (sock :sub)))
+      (connect s1 ep) (connect s2 ep)
+      (subscribe s1 "t")
+      (subscribe s2 "t")
+      (is (equalp (str (format nil "~Ct" (code-char 1))) (recv xpub)))
+      ;; The second identical subscription is not repeated (non-verbose).
+      (signals zmtp:again (progn (settle) (recv xpub :dontwait t)))
+      (unsubscribe s1 "t")
+      (settle)
+      (signals zmtp:again (recv xpub :dontwait t))
+      (unsubscribe s2 "t")
+      (is (equalp (str (format nil "~Ct" (code-char 0))) (recv xpub)))))
+  (with-ctx ()
+    ;; XSUB sends raw subscription messages upstream.
+    (let* ((pub (sock :pub)) (ep (bind-fresh pub :inproc)) (xsub (sock :xsub)))
+      (connect xsub ep)
+      (send xsub (octs 1 (char-code #\k)))
+      (is (wait-until (lambda () (send pub "k1") (ignore-errors (recv xsub :dontwait t))))))))
+
+(test proxy-forwards-pubsub
+  (with-ctx ()
+    (let* ((xsub (sock :xsub)) (xpub (sock :xpub))
+           (upstream (bind-fresh xsub :inproc)) (downstream (bind-fresh xpub :tcp))
+           (pub (sock :pub)) (sub (sock :sub :subscribe "")))
+      (connect pub upstream)
+      (connect sub downstream)
+      (let ((thread (sb-thread:make-thread (lambda () (proxy xsub xpub)) :name "proxy")))
+        (is (wait-until (lambda () (send pub "through") (ignore-errors (recv sub :dontwait t)))))
+        (context-term *ctx* :timeout 2000)
+        (is-false (sb-thread:thread-alive-p (progn (sb-thread:join-thread thread :default nil :timeout 2) thread)))))))
+
+;;; Queueing, HWM, timeouts
+
+(test connect-before-bind-queues
+  (dolist (tr '(:tcp :inproc :ipc))
+    (with-ctx ()
+      (let* ((push (sock :push)) (pull (sock :pull))
+             (ep (if (eq tr :tcp)
+                     ;; find a free port, then release it
+                     (let* ((tmp (sock :pull)) (e (bind-fresh tmp :tcp))) (close tmp) e)
+                     (fresh-endpoint tr))))
+        (connect push ep)
+        (send push "early")
+        (settle)
+        (bind pull ep)
+        (is (string= "early" (recv-string pull)))))))
+
+(test reconnect-after-peer-restart
+  (with-ctx ()
+    (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp))
+           (push (sock :push :reconnect-ivl 50)))
+      (connect push ep)
+      (send push "one")
+      (is (string= "one" (recv-string pull)))
+      (close pull)
+      (settle)
+      (let ((pull2 (sock :pull)))
+        (bind pull2 ep)
+        (send push "two")
+        (is (string= "two" (recv-string pull2)))))))
+
+(test sndhwm-and-dontwait
+  (with-ctx ()
+    (let ((push (sock :push :sndhwm 3)))
+      (connect push (fresh-endpoint :inproc))   ; never bound: messages stay queued
+      (dotimes (i 3) (send push "x" :dontwait t))
+      (signals zmtp:again (send push "x" :dontwait t)))))
+
+(test rcvtimeo
+  (with-ctx ()
+    (let ((pull (make-socket *ctx* :pull :rcvtimeo 100 :linger 0)))
+      (bind-fresh pull :inproc)
+      (let ((start (zmtp::now-ms)))
+        (signals zmtp:again (recv pull))
+        (is (<= 90 (- (zmtp::now-ms) start) 1000))))))
+
+(test hwm-backpressure-over-tcp
+  (with-ctx ()
+    (let* ((pull (sock :pull :rcvhwm 5)) (ep (bind-fresh pull :tcp))
+           (push (sock :push :sndhwm 5)))
+      (connect push ep)
+      ;; The receiver never reads, so eventually sends must fail with AGAIN.
+      (let ((sent 0))
+        (handler-case
+            (loop repeat 100000
+                  do (send push (make-array 10000 :element-type '(unsigned-byte 8)) :dontwait t)
+                     (incf sent))
+          (zmtp:again () nil))
+        (is (< sent 100000))
+        (is (plusp sent))
+        ;; Everything that was accepted is delivered.
+        (is (= sent (loop repeat sent count (recv pull))))))))
+
+(test send-on-wrong-socket-types
+  (with-ctx ()
+    (signals zmtp:not-supported (send (sock :pull) "x"))
+    (signals zmtp:not-supported (recv (sock :push)))
+    (signals zmtp:not-supported (send (sock :sub) "x"))
+    (signals zmtp:not-supported (recv (sock :pub)))
+    (signals zmtp:not-supported (subscribe (sock :pub) "x"))))
+
+(test pair-refuses-second-peer
+  (with-ctx ()
+    (let* ((a (sock :pair)) (ep (bind-fresh a :inproc)))
+      (connect (sock :pair) ep)
+      (settle)
+      (let ((c (sock :pair)))
+        (connect c ep)
+        (settle)
+        (is (= 1 (count-if-not #'zmtp::pipe-terminated (zmtp::socket-pipes a))))))))
+
+(test incompatible-socket-types-do-not-connect
+  (with-ctx ()
+    (let* ((a (sock :push)) (ep (bind-fresh a :tcp)) (b (sock :push)))
+      (connect b ep)
+      (settle)
+      (is (zerop (count-if #'zmtp::pipe-connected (zmtp::socket-pipes a)))))))
+
+;;; Security over TCP
+
+(test plain-over-tcp
+  (let ((*ctx* (make-context :zap-handler
+                             (lambda (req)
+                               (destructuring-bind (user pass) (getf req :credentials)
+                                 (if (and (equalp user (str "admin")) (equalp pass (str "secret")))
+                                     (values "200" "admin")
+                                     "400"))))))
+    (unwind-protect
+         (let* ((server (sock :rep :plain-server t)) (ep (bind-fresh server :tcp))
+                (good (sock :req :plain-username "admin" :plain-password "secret"))
+                (bad (sock :req :plain-username "admin" :plain-password "nope")))
+           (connect good ep)
+           (connect bad ep)
+           (send bad "should not arrive")
+           (send good "hi")
+           (is (string= "hi" (recv-string server)))
+           (send server "ok")
+           (is (string= "ok" (recv-string good)))
+           (signals zmtp:again (recv server :dontwait t)))
+      (context-term *ctx* :timeout 3000))))
+
+(test curve-over-tcp
+  (let ((*ctx* (make-context :zap-handler
+                             (lambda (req)
+                               (if (string= *client-public* (z85-encode (first (getf req :credentials))))
+                                   "200" "400")))))
+    (unwind-protect
+         (let* ((server (sock :router :curve-server t :curve-secretkey *server-secret*))
+                (ep (bind-fresh server :tcp))
+                (client (sock :dealer :curve-serverkey *server-public*
+                                      :curve-publickey *client-public* :curve-secretkey *client-secret*
+                                      :routing-id "c1")))
+           (connect client ep)
+           (send-multipart client (list "secret" (make-array 100000 :element-type '(unsigned-byte 8) :initial-element 3)))
+           (let ((msg (recv-multipart server)))
+             (is (equalp (str "c1") (first msg)))
+             (is (equalp (str "secret") (second msg)))
+             (is (= 100000 (length (third msg)))))
+           (send-multipart server (list "c1" "back"))
+           (is (string= "back" (recv-string client)))
+           ;; A client with another key is rejected by ZAP.
+           (multiple-value-bind (pub sec) (curve-keypair)
+             (let ((intruder (sock :dealer :curve-serverkey *server-public*
+                                           :curve-publickey pub :curve-secretkey sec)))
+               (connect intruder ep)
+               (send intruder "let me in")
+               (settle) (settle)
+               (signals zmtp:again (recv server :dontwait t)))))
+      (context-term *ctx* :timeout 3000))))
+
+(test curve-over-tcp-pubsub
+  (with-ctx ()
+    (let* ((pub (sock :pub :curve-server t :curve-secretkey *server-secret*))
+           (ep (bind-fresh pub :tcp))
+           (sub (sock :sub :subscribe "x" :curve-serverkey *server-public*
+                           :curve-secretkey *client-secret*)))
+      (connect sub ep)
+      (is (wait-until (lambda () (send pub "xyz") (ignore-errors (recv sub :dontwait t))))))))
+
+(test mechanism-mismatch-does-not-connect
+  (with-ctx ()
+    (let* ((server (sock :pull :curve-server t :curve-secretkey *server-secret*))
+           (ep (bind-fresh server :tcp))
+           (client (sock :push)))
+      (connect client ep)
+      (send client "x")
+      (settle) (settle)
+      (signals zmtp:again (recv server :dontwait t)))))
+
+;;; Heartbeats and limits
+
+(test heartbeats-keep-connection-alive
+  (with-ctx ()
+    (let* ((a (sock :pair :heartbeat-ivl 50)) (ep (bind-fresh a :tcp))
+           (b (sock :pair :heartbeat-ivl 50)))
+      (connect b ep)
+      (send b "x")
+      (is (string= "x" (recv-string a)))
+      (sleep 0.5)
+      (send a "still here")
+      (is (string= "still here" (recv-string b))))))
+
+(test handshake-timeout-on-silent-peer
+  ;; A raw TCP server that accepts but never speaks: the client must give up.
+  (with-ctx ()
+    (let ((server (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+      (setf (sb-bsd-sockets:sockopt-reuse-address server) t)
+      (sb-bsd-sockets:socket-bind server #(127 0 0 1) 0)
+      (sb-bsd-sockets:socket-listen server 5)
+      (unwind-protect
+           (let* ((port (nth-value 1 (sb-bsd-sockets:socket-name server)))
+                  (client (sock :push :handshake-ivl 200 :reconnect-ivl 10000)))
+             (connect client (format nil "tcp://127.0.0.1:~D" port))
+             (let ((conn (sb-bsd-sockets:socket-accept server)))
+               (unwind-protect
+                    (let ((stream (sb-bsd-sockets:socket-make-stream conn :input t :element-type '(unsigned-byte 8))))
+                      ;; Read the greeting, then expect EOF once the handshake times out.
+                      (let ((buf (make-array 64 :element-type '(unsigned-byte 8))))
+                        (is (= 64 (read-sequence buf stream))))
+                      (let ((start (zmtp::now-ms)))
+                        (is (null (ignore-errors (loop (when (null (read-byte stream nil nil)) (return nil))))))
+                        (is (< (- (zmtp::now-ms) start) 3000))))
+                 (sb-bsd-sockets:socket-close conn))))
+        (sb-bsd-sockets:socket-close server)))))
+
+(test maxmsgsize-drops-connection
+  (with-ctx ()
+    (let* ((pull (sock :pull :maxmsgsize 1000)) (ep (bind-fresh pull :tcp))
+           (push (sock :push :reconnect-ivl -1)))
+      (connect push ep)
+      (send push (make-array 2000 :element-type '(unsigned-byte 8)))
+      (settle)
+      (signals zmtp:again (recv pull :dontwait t)))))
+
+;;; Poll, close, termination
+
+(test poll-readiness
+  (with-ctx ()
+    (let* ((a (sock :pair)) (b (sock :pair)) (c (sock :pull)))
+      (connect b (bind-fresh a :inproc))
+      (bind-fresh c :inproc)
+      (is (null (poll (list (cons a '(:pollin)) (cons c '(:pollin))) :timeout 50)))
+      (sb-thread:make-thread (lambda () (sleep 0.1) (send b "wake")))
+      (let ((ready (poll (list (cons a '(:pollin)) (cons c '(:pollin))) :timeout 3000)))
+        (is (equal (list (cons a '(:pollin))) ready)))
+      (is (string= "wake" (recv-string a)))
+      (is (equal '(:pollout) (cdr (first (poll (list (cons a '(:pollout))) :timeout 0))))))))
+
+(test linger-flushes-on-close
+  (with-ctx ()
+    (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp))
+           (push (make-socket *ctx* :push :linger 2000)))
+      (connect push ep)
+      (send push "warmup")
+      (is (string= "warmup" (recv-string pull)))
+      (dotimes (i 200) (send push (format nil "m~D" i)))
+      (close push)
+      (is (= 200 (loop repeat 200 count (recv pull)))))))
+
+(test context-term-wakes-blocked-recv
+  (let* ((ctx (make-context))
+         (pull (make-socket ctx :pull :linger 0))
+         (result nil))
+    (bind pull "inproc://blocked")
+    (let ((thread (sb-thread:make-thread
+                   (lambda () (handler-case (recv pull) (zmtp:zmtp-error (e) (setf result e)))))))
+      (sleep 0.1)
+      (context-term ctx :timeout 2000)
+      (sb-thread:join-thread thread :default nil :timeout 2)
+      (is (typep result 'zmtp:zmtp-error)))))
+
+(test closed-socket-errors
+  (with-ctx ()
+    (let ((s (sock :pair)))
+      (close s)
+      (signals zmtp:socket-closed (send s "x"))
+      (signals zmtp:socket-closed (bind s "inproc://x"))
+      (is (null (close s))))))
+
+(test unbind-and-rebind
+  (with-ctx ()
+    (let* ((a (sock :pull)) (ep (bind-fresh a :tcp)))
+      (unbind a ep)
+      (let ((b (sock :pull)))
+        (is (string= ep (bind b ep))))
+      (signals zmtp:invalid-argument (unbind a ep)))))
+
+(test bind-errors
+  (with-ctx ()
+    (let* ((a (sock :pull)) (ep (bind-fresh a :tcp)))
+      (signals zmtp:address-in-use (bind (sock :pull) ep))
+      (signals zmtp:address-in-use (bind (sock :pull) (progn (bind a "inproc://dup") "inproc://dup")))
+      (signals zmtp:invalid-argument (bind a "bogus"))
+      (signals zmtp:not-supported (bind a "udp://1.2.3.4:5")))))
+
+(test disconnect-stops-delivery
+  (with-ctx ()
+    (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp)) (push (sock :push)))
+      (connect push ep)
+      (send push "a")
+      (is (string= "a" (recv-string pull)))
+      (disconnect push ep)
+      (signals zmtp:again (send push "b" :dontwait t)))))
+
+(test many-messages-throughput-sanity
+  (with-ctx ()
+    (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp)) (push (sock :push)) (n 20000))
+      (connect push ep)
+      (let ((sender (sb-thread:make-thread (lambda () (dotimes (i n) (send push (format nil "~D" i)))))))
+        (is (= n (loop for i below n
+                       count (string= (format nil "~D" i) (recv-string pull)))))
+        (sb-thread:join-thread sender)))))

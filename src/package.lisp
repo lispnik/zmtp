@@ -1,0 +1,24 @@
+;;;; package.lisp
+
+(defpackage #:zmtp
+  (:use #:common-lisp)
+  (:shadow #:close)
+  (:export
+   ;; context
+   #:context #:make-context #:context-term #:with-context #:*zap-handler*
+   #:context-zap-handler
+   ;; sockets
+   #:socket #:make-socket #:close #:with-socket #:socket-type
+   #:bind #:connect #:unbind #:disconnect
+   #:socket-option #:subscribe #:unsubscribe
+   #:send #:recv #:recv-string #:send-multipart #:recv-multipart
+   #:poll #:proxy
+   ;; curve / z85
+   #:z85-encode #:z85-decode #:curve-keypair #:curve-public
+   ;; conditions
+   #:zmtp-error #:zmtp-error-code
+   #:again #:fsm-error #:terminated #:not-supported #:host-unreachable
+   #:invalid-argument #:address-in-use #:protocol-error #:handshake-error
+   #:socket-closed
+   ;; low level (exported for tests and advanced use)
+   #:*debug*))
