@@ -3,3 +3,4 @@ ocicl/
 systems.csv
 .venv/
 __pycache__/
+.agent-shell/
