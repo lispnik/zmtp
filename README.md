@@ -1,6 +1,8 @@
 # zmtp — ZeroMQ in pure Common Lisp
 
-A ZeroMQ implementation written in Common Lisp for SBCL, with no FFI and no libzmq.
+A ZeroMQ implementation written in Common Lisp for SBCL, without libzmq. Its only foreign
+calls are a few libc socket functions (`connect`, `bind`, `getsockopt`, `setsockopt`,
+`if_nametoindex`) that `sb-bsd-sockets` does not cover.
 It covers the ZMTP 3.1 wire protocol, all eleven classic socket types, the tcp, ipc
 and inproc transports, and NULL, PLAIN and CURVE security, each in both the client
 and server role. It interoperates with libzmq 4.3; the interop test suite checks this.
@@ -62,8 +64,8 @@ CURVE, with a ZAP hook on the server's context:
 |---|---|
 | `make-context &key zap-handler`, `context-term`, `with-context` | `context-term` wakes blocked calls (`terminated`), closes sockets, joins threads |
 | `make-socket ctx type &rest options`, `close s &key linger`, `with-socket` | types: `:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull` |
-| `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `tcp://[::1]:port`, `ipc:///path`, `inproc://name` |
-| `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background |
+| `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `tcp://[::1]:port`, `tcp://[fe80::1%en0]:port`, `ipc:///path`, `inproc://name` |
+| `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background, trying each address of a host name in turn |
 | `send s data &key more dontwait`, `recv s &key dontwait` → `(values octets more-p)` | data: octet vector, string (UTF-8) or NIL |
 | `send-multipart`, `recv-multipart`, `recv-string` | |
 | `subscribe`, `unsubscribe` | SUB/XSUB |
@@ -79,8 +81,9 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
 (30000), `:maxmsgsize`, `:router-mandatory`, `:xpub-verbose`, `:plain-server
 :plain-username :plain-password`, `:curve-server :curve-publickey :curve-secretkey
 :curve-serverkey` (Z85 strings or 32 octets), `:zap-domain`, `:immediate`, `:conflate`,
-`:ipv6`, `:tcp-keepalive :tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl`
-(-1 = OS default); read-only `:type :last-endpoint :rcvmore :events`.
+`:ipv6`, `:connect-timeout` (0 = until the OS gives up), `:tcp-keepalive
+:tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl` (-1 = OS default); read-only
+`:type :last-endpoint :rcvmore :events`.
 
 - `:immediate` — a connecting socket only queues messages to peers whose connection is
   complete, and drops what is queued for a peer when its connection is lost. Set it
@@ -125,7 +128,8 @@ transport  tcp/ipc listeners, reconnecting sessions, inproc links
 engine     one connection: greeting, handshake, frames, heartbeats (reader + writer thread)
 mechanism  NULL / PLAIN / CURVE client+server as pure state machines, ZAP hook
 wire       greeting, frames, commands, metadata (pure functions)
-crypto     crypto_box / secretbox from Ironclad X25519, XSalsa20, Poly1305 + own HSalsa20
+x25519     constant-time X25519 (RFC 7748)
+crypto     crypto_box / secretbox: own X25519 and HSalsa20, Ironclad XSalsa20 and Poly1305
 z85        RFC 32
 ```
 
@@ -136,7 +140,19 @@ z85        RFC 32
   empty to non-empty, so a sender that is ahead of its receiver pays no wakeup per message.
 - Subscriptions are held in a reference-counted byte trie, so matching a message costs at
   most one step per byte of its first frame, however many topics are subscribed. A PUB
-  socket keeps one trie per peer and checks each peer in turn.
+  socket also keeps one shared trie whose nodes list the peers subscribed to each prefix,
+  so it finds every matching peer in a single walk, whatever the number of peers.
+- X25519 is a port of TweetNaCl's: 16 limbs of 16 bits, a Montgomery ladder of a fixed
+  255 steps, and swaps done with a mask. All limbs carry type declarations that let SBCL
+  compile the arithmetic to machine-word instructions, so no bignum arithmetic (whose time
+  depends on operand size) is involved. The tests check the compiled code for this: it
+  calls no generic or bignum arithmetic, and (on arm64) every conditional branch compares
+  a loop counter with a constant. A timing comparison between very different scalars was
+  tried and dropped, since it could not tell this implementation from Ironclad's bignum
+  one. It is about 0.8 ms per operation, against Ironclad's 0.6 ms.
+- TCP connects run in non-blocking mode, so a pending connect gives up after
+  `:connect-timeout` and ends promptly when the socket closes. Closing a bound socket
+  interrupts its listener thread instead of waiting for it to poll.
 - Each connection runs a reader thread and a writer thread. The writer doubles as the
   handshake watchdog. On the connect side, a socket keeps its pipe for an endpoint across
   reconnects, so messages sent before the peer exists are queued. Subscriptions are
@@ -152,9 +168,12 @@ z85        RFC 32
 
 ## Tests
 
-- **Crypto known-answer tests**: RFC 7748 X25519, box/secretbox/beforenm vectors generated
-  with libsodium, RFC 32 Z85, and the `zmq_curve(7)` test keys. A CURVE HELLO built from a
-  fixed transient key is compared byte for byte with a libsodium-built reference.
+- **Crypto known-answer tests**: RFC 7748 X25519 (including the 1,000-iteration vector),
+  box/secretbox/beforenm vectors generated with libsodium, RFC 32 Z85, and the
+  `zmq_curve(7)` test keys. A CURVE HELLO built from a fixed transient key is compared byte
+  for byte with a libsodium-built reference. X25519 is also compared with Ironclad on
+  random inputs and on non-canonical points (p-1, p, p+1, top bit set), and its compiled
+  code is checked as described above.
 - **Codec**: property tests over frame sizes and flags, boundary cases (255/256-byte
   frames), and rejection of malformed greetings, frames, commands and metadata.
 - **Handshakes in memory**: NULL, PLAIN and CURVE succeed; incompatible socket types are
@@ -165,39 +184,52 @@ z85        RFC 32
   TCP, heartbeats, handshake timeout against a silent peer, maxmsgsize, unbind/rebind, and
   context termination waking blocked calls.
 - **Features**: the subscription trie (including 5,000 topics and PUB/SUB with 3,000
-  subscriptions), IPv6 loopback and wildcard binds, connecting to a host name over IPv6, monitor events for the server and
-  client lifecycle, retries and authentication failures, `:immediate`, `:conflate`, and
-  keepalive options reaching the kernel. The IPv6 tests are skipped on machines without
-  an IPv6 loopback.
+  subscriptions), PUB delivering once to overlapping subscriptions and forgetting departed
+  peers, IPv6 loopback and wildcard binds, connecting to a host name over IPv6, falling
+  back to a host name's second address, link-local addresses with a scope, connect
+  timeouts and closing during a pending connect, monitor events for the server and client
+  lifecycle, retries and authentication failures, `:immediate`, `:conflate`, and keepalive
+  options reaching the kernel. Tests that need an IPv6 loopback or a link-local loopback
+  address (macOS has `fe80::1%lo0`) skip themselves where there is none.
 - **Interop with libzmq 4.3.5**:
   - REQ/REP, DEALER/ROUTER, PUB/SUB, XPUB and PUSH/PULL in both directions
   - a libzmq REQ connecting to a Lisp REP over IPv6
   - frames up to 70 KB
   - PLAIN and CURVE, client and server, accepted and rejected through ZAP
   - libzmq's heartbeats answered, and our heartbeats answered by libzmq
+  - monitor events: our event numbers equal libzmq's, and pyzmq's own parser decodes
+    the monitor messages we produce into the same events, values and endpoints
 
-Rough throughput on one machine, PUSH→PULL with 16-byte messages
-(`bench/throughput.lisp`; the figures vary a good deal between runs): 3 to 4 million
-msg/s over inproc and 1 to 1.5 million msg/s over TCP loopback.
+Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
+`bench/pubsub.lisp`; they vary a good deal between runs):
+
+| | |
+|---|---|
+| PUSH→PULL, 16-byte messages | 3 to 4 million msg/s over inproc, 1.5 to 2 million over TCP loopback |
+| PUSH→PULL over TCP, CURVE | about 310k msg/s for 16-byte messages, about 110 MB/s for 4 KB messages |
+| Connect to first message over TCP | about 0.3 ms without security, about 10 ms with CURVE (12 X25519 operations) |
+| PUB to subscribers on distinct topics | about 540k msg/s with 500 subscribers, 140k with 2,000 |
 
 ## Limitations
 
 - SBCL only: it uses `sb-bsd-sockets`, `sb-thread` and `sb-sys`.
-- Scoped IPv6 addresses (`fe80::1%en0`) are not supported. Only the first address of a
-  host name is tried, and connects use blocking DNS lookup and `connect()`.
+- Host name lookup blocks the connecting thread (not the caller of `connect`), and a
+  slow lookup is not cut short by closing the socket.
+- Non-blocking connects, scoped IPv6 addresses and keepalive tuning need the per-OS
+  constants this library knows: Linux, macOS and FreeBSD. Elsewhere connects block,
+  scopes are rejected and only `:tcp-keepalive` itself takes effect.
 - Peers must speak ZMTP 3.x. ZMTP 1.0/2.0 (libzmq < 3.2) is not supported.
 - ZAP is an in-process Lisp hook (`:zap-handler`). The `inproc://zeromq.zap.01` REQ/REP
   protocol is not implemented.
 - Not implemented: draft socket types (CLIENT/SERVER, RADIO/DISH, …).
-- Monitor events are not interop-tested against libzmq's own monitor, and
-  `:connect-delayed`, `:bind-failed` and `:close-failed` are never emitted (a failed
-  bind signals a condition instead).
-- Keepalive idle/count/interval are set on Linux, macOS and FreeBSD only; elsewhere
-  only `:tcp-keepalive` itself takes effect.
-- X25519 is Ironclad's implementation, which uses bignum arithmetic and makes no
-  constant-time guarantee.
-- A PUB socket matches each message against every connected peer in turn, so publishing
-  cost grows with the number of subscribers (though no longer with the number of topics).
+- `:connect-delayed`, `:bind-failed` and `:close-failed` monitor events are never emitted
+  (a failed bind signals a condition instead).
+- Constant-time X25519 is shown, not guaranteed: Common Lisp gives no such guarantee, and
+  the checks above are of SBCL's compiled code on the machines tested. The disassembly
+  branch check runs on arm64 only; the generic-arithmetic check runs everywhere.
+- On each send, a PUB socket still glances at every peer's inbound queue for new
+  subscriptions (one unlocked length check per peer), so publishing cost still grows
+  slightly with the number of peers.
 
 ## License
 

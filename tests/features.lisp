@@ -88,6 +88,35 @@
       (send pub "topic-18/still")
       (is (string= "topic-18/still" (recv-string sub))))))
 
+(test pub-delivers-once-to-overlapping-subscriptions
+  (with-ctx ()
+    (let* ((pub (sock :pub)) (ep (bind-fresh pub :inproc))
+           (a (sock :sub)) (b (sock :sub)))
+      (dolist (topic '("a" "ab" "abc")) (subscribe a topic))
+      (subscribe b "abd")
+      (connect a ep)
+      (connect b ep)
+      (is (wait-until (lambda ()
+                        (send pub "abd-probe")
+                        (ignore-errors (recv b :dontwait t)))))
+      (drain a)
+      (drain b)
+      (send pub "abcdef")
+      (send pub "abdx")
+      (send pub "zzz")
+      (is (string= "abcdef" (recv-string a)))
+      (is (string= "abdx" (recv-string a)) "matched by \"a\" and \"ab\": delivered once")
+      (signals zmtp:again (recv a :dontwait t))
+      (is (string= "abdx" (recv-string b)))
+      (signals zmtp:again (recv b :dontwait t))
+      ;; When the subscribers go, the shared trie is emptied.
+      (close a)
+      (close b)
+      (is (wait-until (lambda ()
+                        (send pub "abd-flush")   ; sending also processes peer departures
+                        (let ((root (zmtp::pub-mtrie pub)))
+                          (and (null (zmtp::subs-pipes root)) (zmtp::subs-childless-p root)))))))))
+
 ;;; IPv6
 
 (defun ipv6-loopback-p ()
@@ -108,16 +137,34 @@
   (is (= 16 (length (zmtp::resolve-host "*" t))))
   (is (string= "[::1]:80" (zmtp::format-tcp-address (zmtp::resolve-host "::1") 80))))
 
-(test host-name-address-family-choice
+(test host-name-address-order
   (let ((v4 (list #(10 0 0 1) #(10 0 0 2)))
         (v6 (list (zmtp::parse-ipv6 "2001:db8::1"))))
-    (is (equalp #(10 0 0 1) (zmtp::choose-address v4 v6 nil)) "IPv4 preferred by default")
-    (is (equalp (first v6) (zmtp::choose-address v4 v6 t)) "IPv6 preferred with :ipv6")
-    (is (equalp (first v6) (zmtp::choose-address '() v6 nil)) "IPv6-only name still resolves")
-    (is (equalp #(10 0 0 1) (zmtp::choose-address v4 '() t)) "IPv4-only name still resolves")
-    (is (null (zmtp::choose-address '() '() t))))
+    (is (equalp (append v4 v6) (zmtp::order-addresses v4 v6 nil)) "IPv4 first by default")
+    (is (equalp (append v6 v4) (zmtp::order-addresses v4 v6 t)) "IPv6 first with :ipv6")
+    (is (equalp v6 (zmtp::order-addresses '() v6 nil)) "IPv6-only name still resolves")
+    (is (equalp v4 (zmtp::order-addresses v4 '() t)) "IPv4-only name still resolves"))
   (signals zmtp:invalid-argument (zmtp::resolve-host "no-such-host.invalid")))
 
+(test scoped-ipv6-parsing
+  (is (equal '(:tcp "fe80::1%lo0" 5555) (zmtp::parse-endpoint "tcp://[fe80::1%lo0]:5555")))
+  (is (equal '(:tcp "fe80::1%3" 0) (zmtp::parse-endpoint "tcp://[fe80::1%3]:*")))
+  (signals zmtp:invalid-argument (zmtp::parse-endpoint "tcp://[nonsense%lo0]:5555"))
+  (is (equal '(3) (mapcar #'cdr (zmtp::resolve-addresses "fe80::1%3"))))
+  (signals zmtp:invalid-argument (zmtp::resolve-addresses "fe80::1%no-such-interface0"))
+  (signals zmtp:invalid-argument (zmtp::resolve-addresses "127.0.0.1%3"))
+  (is (string= "[fe80::1%lo0]:80"
+               (zmtp::format-tcp-address (zmtp::parse-ipv6 "fe80::1") 80 "lo0"))))
+
+(test make-sockaddr-layout
+  (let ((v4 (zmtp::make-sockaddr #(127 0 0 1) #x1234))
+        (v6 (zmtp::make-sockaddr (zmtp::parse-ipv6 "fe80::1") #x1234 7)))
+    (is (= 16 (length v4)))
+    (is (= 28 (length v6)))
+    (is (equalp #(#x12 #x34 127 0 0 1) (subseq v4 2 8)) "port and address in network order")
+    (is (equalp #(#x12 #x34) (subseq v6 2 4)))
+    (is (equalp (zmtp::parse-ipv6 "fe80::1") (subseq v6 8 24)))
+    #-big-endian (is (equalp #(7 0 0 0) (subseq v6 24 28)) "scope id in host order")))
 (defun localhost-has-ipv6-p ()
   (and (ipv6-loopback-p)
        (ignore-errors (nth-value 1 (zmtp::lookup-host "localhost")))))
@@ -135,6 +182,67 @@
           (connect push (format nil "tcp://localhost:~A" port))
           (send push "by name over v6")
           (is (string= "by name over v6" (recv-string pull)))))))
+
+(defun link-local-loopback ()
+  "An endpoint on a link-local loopback address, if this machine has one (macOS: fe80::1%lo0)."
+  (ignore-errors
+   (let ((index (zmtp::scope-index "lo0"))
+         (raw (make-instance 'sb-bsd-sockets:inet6-socket :type :stream :protocol :tcp)))
+     (unwind-protect
+          (and (zmtp::%sys-bind (sb-bsd-sockets:socket-file-descriptor raw)
+                                (zmtp::make-sockaddr (zmtp::parse-ipv6 "fe80::1") 0 index))
+               "tcp://[fe80::1%lo0]:*")
+       (sb-bsd-sockets:socket-close raw)))))
+
+(test scoped-ipv6-req-rep
+  (let ((endpoint (link-local-loopback)))
+    (if (not endpoint)
+        (skip "No link-local loopback address on this machine")
+        (with-ctx ()
+          (let* ((rep (sock :rep)) (req (sock :req))
+                 (ep (bind rep endpoint)))
+            (is (eql 0 (search "tcp://[fe80::1%lo0]:" ep)))
+            (connect req ep)
+            (send req "link-local")
+            (is (string= "link-local" (recv-string rep)))
+            (send rep "ok")
+            (is (string= "ok" (recv-string req))))))))
+
+(test connect-tries-every-address
+  ;; With :ipv6 off, "localhost" yields 127.0.0.1 first; the listener is on ::1
+  ;; only, so the connection succeeds only if the next address is tried.
+  (if (not (localhost-has-ipv6-p))
+      (skip "localhost has no IPv6 address on this machine")
+      (with-ctx ()
+        (let* ((pull (sock :pull)) (push (sock :push))
+               (ep (bind pull "tcp://[::1]:*"))
+               (port (subseq ep (1+ (position #\: ep :from-end t)))))
+          (is (= 4 (length (zmtp::resolve-host "localhost"))))
+          (connect push (format nil "tcp://localhost:~A" port))
+          (send push "second address")
+          (is (string= "second address" (recv-string pull)))))))
+
+(test pending-connect-does-not-block-close
+  ;; 10.255.255.1 is normally unroutable, so the connect hangs until the OS gives
+  ;; up; where it fails at once instead, this still passes.
+  (with-ctx ()
+    (let ((push (sock :push)) (start (get-internal-real-time)))
+      (connect push "tcp://10.255.255.1:5555")
+      (sleep 0.3)
+      (close push)
+      (context-term *ctx* :timeout 3000)
+      (is (< (- (get-internal-real-time) start) (* 2 internal-time-units-per-second))
+          "close and context-term returned promptly"))))
+
+(test connect-timeout-retries
+  (with-ctx ()
+    (let* ((push (sock :push :connect-timeout 150 :reconnect-ivl 50))
+           (mon (monitored push)))
+      (connect push "tcp://10.255.255.1:5555")
+      ;; A timed-out (or refused) attempt is followed by a retry well within a second.
+      (let ((start (get-internal-real-time)))
+        (is (eq :connect-retried (first (first (events-until mon :connect-retried)))))
+        (is (< (- (get-internal-real-time) start) internal-time-units-per-second))))))
 
 (test ipv6-loopback-req-rep
   (if (not (ipv6-loopback-p))

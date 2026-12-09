@@ -35,7 +35,7 @@
     :plain-server nil :plain-username nil :plain-password nil
     :curve-server nil :curve-publickey nil :curve-secretkey nil :curve-serverkey nil
     :zap-domain ""
-    :immediate nil :conflate nil :ipv6 nil
+    :immediate nil :conflate nil :ipv6 nil :connect-timeout 0
     :tcp-keepalive -1 :tcp-keepalive-idle -1 :tcp-keepalive-cnt -1 :tcp-keepalive-intvl -1))
 
 (defclass socket ()
@@ -54,6 +54,8 @@
    (monitor :initform nil :accessor socket-monitor-state
             :documentation "NIL, or (pair-socket . event-list) while SOCKET-MONITOR is active.")
    (in-cursor :initform 0 :accessor socket-in-cursor)
+   (reap-needed :initform nil :accessor socket-reap-needed
+                :documentation "True while some terminated pipe is still in PIPES, waiting to drain.")
    (out-cursor :initform 0 :accessor socket-out-cursor)))
 
 (defmethod print-object ((s socket) stream)
@@ -195,14 +197,18 @@ OPTIONS is a plist of socket options, e.g. :sndhwm 100 :subscribe \"\"."
         (xpipe-lost s pipe))
       (mqueue-clear (pipe-out pipe))
       (when (member pipe (socket-pipes s))
-        (when (mqueue-empty-p (pipe-in pipe))
-          (%remove-pipe s pipe))))
+        (if (mqueue-empty-p (pipe-in pipe))
+            (%remove-pipe s pipe)
+            (setf (socket-reap-needed s) t))))
     (notify (socket-sig s))))
 
 (defun reap-pipes (s)
-  (dolist (p (socket-pipes s))
-    (when (pipe-dead-p p)
-      (%remove-pipe s p))))
+  "Remove terminated pipes that have drained.  Free unless some pipe was terminated."
+  (when (socket-reap-needed s)
+    (dolist (p (socket-pipes s))
+      (when (pipe-dead-p p)
+        (%remove-pipe s p)))
+    (setf (socket-reap-needed s) (some #'pipe-terminated (socket-pipes s)))))
 
 ;;; Waiting
 

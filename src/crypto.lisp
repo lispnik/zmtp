@@ -1,4 +1,7 @@
-;;;; crypto.lisp -- NaCl crypto_box / crypto_secretbox on top of Ironclad
+;;;; crypto.lisp -- NaCl crypto_box / crypto_secretbox
+;;;;
+;;;; X25519 is our own constant-time implementation (x25519.lisp); XSalsa20 and
+;;;; Poly1305 come from Ironclad.
 ;;;;
 ;;;; crypto_box(m, n, pk, sk)  = secretbox(m, n, HSalsa20(X25519(sk, pk), 0^16))
 ;;;; secretbox(m, n, k)        = tag || c  where
@@ -58,17 +61,17 @@ Used by tests to make handshakes deterministic.  NIL means Ironclad's OS PRNG.")
 
 ;;; X25519
 
+(defparameter +x25519-base-point+
+  (let ((v (make-octets 32))) (setf (aref v 0) 9) v))
+
 (defun x25519-public (secret)
   "Public key for a 32-octet Curve25519 SECRET key."
-  (getf (ironclad:destructure-private-key
-         (ironclad:make-private-key :curve25519 :x (to-octets secret)))
-        :y))
+  (x25519-scalarmult secret +x25519-base-point+))
 
 (defun x25519 (secret public)
-  (let ((shared (ironclad:diffie-hellman
-                 (ironclad:make-private-key :curve25519 :x secret :y (make-octets 32))
-                 (ironclad:make-public-key :curve25519 :y public))))
-    (when (every #'zerop shared)
+  (let ((shared (x25519-scalarmult secret public)))
+    ;; OR every octet rather than stopping at the first non-zero one.
+    (when (zerop (reduce #'logior shared))
       (error 'protocol-error :message "X25519 produced the all-zero shared secret"))
     shared))
 

@@ -13,6 +13,7 @@
                              (:file "util")
                              (:file "conditions")
                              (:file "z85")
+                             (:file "x25519")
                              (:file "crypto")
                              (:file "wire")
                              (:file "mechanism")
@@ -27,7 +28,7 @@
 
 (asdf:defsystem "zmtp/tests"
   :description "Unit and integration tests for zmtp."
-  :depends-on ("zmtp" "fiveam" "sb-posix" "sb-bsd-sockets")
+  :depends-on ("zmtp" "fiveam" "sb-posix" "sb-bsd-sockets" "ironclad")
   :serial t
   :components ((:module "tests"
                 :serial t

@@ -17,11 +17,12 @@
                  (zerror 'invalid-argument "TCP endpoint needs host:port: ~S" endpoint))
                (let ((host (subseq rest 0 colon))
                      (port-string (subseq rest (1+ colon))))
-                 ;; IPv6 literals are bracketed: tcp://[::1]:5555
+                 ;; IPv6 literals are bracketed, optionally with a scope:
+                 ;; tcp://[::1]:5555, tcp://[fe80::1%en0]:5555
                  (when (and (plusp (length host)) (char= (char host 0) #\[))
                    (unless (and (> (length host) 2)
                                 (char= (char host (1- (length host))) #\])
-                                (parse-ipv6 (subseq host 1 (1- (length host)))))
+                                (parse-ipv6 (split-scope (subseq host 1 (1- (length host))))))
                      (zerror 'invalid-argument "Bad IPv6 address in ~S" endpoint))
                    (setf host (subseq host 1 (1- (length host)))))
                  (list :tcp host
@@ -54,12 +55,29 @@
        (every (lambda (c) (or (digit-char-p c 16) (find c ":."))) host)
        (ignore-errors (sb-bsd-sockets:make-inet6-address host))))
 
-(defun choose-address (v4-addresses v6-addresses ipv6)
-  "Pick the address to use from a name lookup's IPv4 and IPv6 results: the first of
-the preferred family (IPv6 when IPV6 is set, else IPv4), or else the first of the other."
-  (let ((preferred (if ipv6 v6-addresses v4-addresses))
-        (other (if ipv6 v4-addresses v6-addresses)))
-    (or (first preferred) (first other))))
+(defun split-scope (host)
+  "Split an IPv6 literal's zone: \"fe80::1%en0\" -> (values \"fe80::1\" \"en0\")."
+  (let ((p (position #\% host)))
+    (if p
+        (values (subseq host 0 p) (subseq host (1+ p)))
+        (values host nil))))
+
+(defun scope-index (name)
+  "Interface index for an IPv6 scope NAME (an interface name or a number)."
+  (or (ignore-errors (parse-integer name))
+      (let ((index (sb-alien:alien-funcall
+                    (sb-alien:extern-alien "if_nametoindex"
+                                           (function sb-alien:unsigned sb-alien:c-string))
+                    name)))
+        (and (plusp index) index))
+      (zerror 'invalid-argument "Unknown network interface ~S" name)))
+
+(defun order-addresses (v4-addresses v6-addresses ipv6)
+  "A name lookup's addresses in the order to try them: the preferred family first
+(IPv6 when IPV6 is set, else IPv4), then the other."
+  (if ipv6
+      (append v6-addresses v4-addresses)
+      (append v4-addresses v6-addresses)))
 
 (defun lookup-host (host)
   "Resolve the name HOST.  Returns (values ipv4-addresses ipv6-addresses), either possibly empty."
@@ -67,18 +85,29 @@ the preferred family (IPv6 when IPV6 is set, else IPv4), or else the first of th
     (values (and v4 (sb-bsd-sockets:host-ent-addresses v4))
             (and v6 (sb-bsd-sockets:host-ent-addresses v6)))))
 
+(defun resolve-addresses (host &optional ipv6)
+  "The addresses HOST stands for, in the order to try them, as a list of
+(address-vector . scope-id).  An address vector has 4 elements for IPv4 and 16 for
+IPv6.  IPV6 is the :ipv6 socket option: it makes the wildcard the IPv6 one and puts
+a name's IPv6 addresses first."
+  (multiple-value-bind (bare scope) (split-scope host)
+    (let ((literal (or (parse-ipv4 bare) (parse-ipv6 bare))))
+      (cond ((or (string= bare "*") (string= bare ""))
+             (list (cons (if ipv6 (make-array 16 :initial-element 0) (vector 0 0 0 0)) 0)))
+            (literal
+             (when (and scope (/= (length literal) 16))
+               (zerror 'invalid-argument "Only IPv6 addresses take a scope: ~S" host))
+             (list (cons literal (if scope (scope-index scope) 0))))
+            (t
+             (multiple-value-bind (v4 v6) (handler-case (lookup-host bare)
+                                            (error () (values nil nil)))
+               (or (mapcar (lambda (a) (cons a 0)) (order-addresses v4 v6 ipv6))
+                   (zerror 'invalid-argument "Cannot resolve host ~S" host))))))))
+
 (defun resolve-host (host &optional ipv6)
-  "Address vector for HOST: 4 elements for IPv4, 16 for IPv6.  IPV6 is the :ipv6
-socket option: it makes the wildcard the IPv6 one, and makes host names prefer
-their IPv6 address.  Either way a name with only one family of address resolves."
-  (cond ((or (string= host "*") (string= host ""))
-         (if ipv6 (make-array 16 :initial-element 0) (vector 0 0 0 0)))
-        ((parse-ipv4 host))
-        ((parse-ipv6 host))
-        (t (or (handler-case (multiple-value-bind (v4 v6) (lookup-host host)
-                               (choose-address v4 v6 ipv6))
-                 (error () nil))
-               (zerror 'invalid-argument "Cannot resolve host ~S" host)))))
+  "The first address of RESOLVE-ADDRESSES: (values address-vector scope-id)."
+  (destructuring-bind (address . scope-id) (first (resolve-addresses host ipv6))
+    (values address scope-id)))
 
 (defun make-tcp-socket (address)
   (make-instance (if (= (length address) 16)
@@ -86,15 +115,26 @@ their IPv6 address.  Either way a name with only one family of address resolves.
                      'sb-bsd-sockets:inet-socket)
                  :type :stream :protocol :tcp))
 
-(defun format-tcp-address (address port)
+(defun format-tcp-address (address port &optional scope)
   (if (= (length address) 16)
-      (format nil "[~A]:~D" (sb-bsd-sockets::unparse-inet6-address address) port)
+      (format nil "[~A~@[%~A~]]:~D" (sb-bsd-sockets::unparse-inet6-address address) scope port)
       (format nil "~{~D~^.~}:~D" (coerce address 'list) port)))
 
-;;; TCP keepalive tuning.  sb-bsd-sockets only exposes these on Linux, so they
-;;; are set with setsockopt(2) directly; the option numbers differ per OS.
+;;; Direct system calls
+;;;
+;;; sb-bsd-sockets cannot connect without blocking the thread, cannot set an
+;;; IPv6 scope id, and only exposes the keepalive tuning options on Linux, so
+;;; those go through connect(2), bind(2), getsockopt(2) and setsockopt(2)
+;;; directly.  Constants and the sockaddr layout differ per OS.
 
 (defconstant +ipproto-tcp+ 6)
+(defconstant +af-inet+ 2)
+
+(defparameter +af-inet6+ #+linux 10 #+darwin 30 #+freebsd 28 #-(or linux darwin freebsd) nil)
+(defparameter +einprogress+ #+linux 115 #+(or darwin freebsd) 36 #-(or linux darwin freebsd) nil)
+(defparameter +eaddrinuse+ #+linux 98 #+(or darwin freebsd) 48 #-(or linux darwin freebsd) nil)
+(defparameter +sol-socket+ #+linux 1 #+(or darwin freebsd) #xffff #-(or linux darwin freebsd) nil)
+(defparameter +so-error+ #+linux 4 #+(or darwin freebsd) #x1007 #-(or linux darwin freebsd) nil)
 
 (defparameter +tcp-keepalive-options+
   #+linux '(:idle 4 :intvl 5 :cnt 6)
@@ -103,31 +143,128 @@ their IPv6 address.  Either way a name with only one family of address resolves.
   #-(or linux darwin freebsd) '()
   "setsockopt names for the keepalive idle time, probe interval and probe count.")
 
+(defun raw-calls-supported-p ()
+  (and +af-inet6+ +einprogress+ +sol-socket+ +so-error+ t))
+
+(defun setsockopt-int (fd level name value)
+  "Set an int socket option.  Returns T on success."
+  (sb-alien:with-alien ((v sb-alien:int value))
+    (zerop (sb-alien:alien-funcall
+            (sb-alien:extern-alien "setsockopt"
+                                   (function sb-alien:int sb-alien:int sb-alien:int sb-alien:int
+                                             (* sb-alien:int) sb-alien:unsigned-int))
+            fd level name (sb-alien:addr v) (sb-alien:alien-size sb-alien:int :bytes)))))
+
+(defun getsockopt-int (fd level name)
+  "Read an int socket option, or NIL if it cannot be read."
+  (sb-alien:with-alien ((v sb-alien:int 0)
+                        (len sb-alien:unsigned-int (sb-alien:alien-size sb-alien:int :bytes)))
+    (and (zerop (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "getsockopt"
+                                        (function sb-alien:int sb-alien:int sb-alien:int sb-alien:int
+                                                  (* sb-alien:int) (* sb-alien:unsigned-int)))
+                 fd level name (sb-alien:addr v) (sb-alien:addr len)))
+         v)))
+
 (defun set-tcp-keepalive-option (raw which value)
   "Set keepalive parameter WHICH (:idle :intvl :cnt) on RAW.  Returns T on success."
   (let ((name (getf +tcp-keepalive-options+ which)))
-    (and name
-         (sb-alien:with-alien ((v sb-alien:int value))
-           (zerop (sb-alien:alien-funcall
-                   (sb-alien:extern-alien "setsockopt"
-                                          (function sb-alien:int sb-alien:int sb-alien:int sb-alien:int
-                                                    (* sb-alien:int) sb-alien:unsigned-int))
-                   (sb-bsd-sockets:socket-file-descriptor raw) +ipproto-tcp+ name
-                   (sb-alien:addr v) (sb-alien:alien-size sb-alien:int :bytes)))))))
+    (and name (setsockopt-int (sb-bsd-sockets:socket-file-descriptor raw) +ipproto-tcp+ name value))))
 
 (defun tcp-keepalive-option (raw which)
   "Current value of keepalive parameter WHICH on RAW, or NIL if it cannot be read."
   (let ((name (getf +tcp-keepalive-options+ which)))
-    (and name
-         (sb-alien:with-alien ((v sb-alien:int 0)
-                               (len sb-alien:unsigned-int (sb-alien:alien-size sb-alien:int :bytes)))
-           (and (zerop (sb-alien:alien-funcall
-                        (sb-alien:extern-alien "getsockopt"
-                                               (function sb-alien:int sb-alien:int sb-alien:int sb-alien:int
-                                                         (* sb-alien:int) (* sb-alien:unsigned-int)))
-                        (sb-bsd-sockets:socket-file-descriptor raw) +ipproto-tcp+ name
-                        (sb-alien:addr v) (sb-alien:addr len)))
-                v)))))
+    (and name (getsockopt-int (sb-bsd-sockets:socket-file-descriptor raw) +ipproto-tcp+ name))))
+
+(defun put-host-order (v offset n size)
+  "Store the SIZE-octet integer N at OFFSET in the machine's own byte order."
+  (dotimes (i size v)
+    (setf (aref v (+ offset #+big-endian (- size 1 i) #-big-endian i))
+          (ldb (byte 8 (* 8 i)) n))))
+
+(defun make-sockaddr (address port &optional (scope-id 0))
+  "A struct sockaddr_in or sockaddr_in6, as octets, for ADDRESS (4 or 16 octets) and PORT."
+  (let* ((v6 (= (length address) 16))
+         (size (if v6 28 16))
+         (family (if v6 +af-inet6+ +af-inet+))
+         (sa (make-octets size)))
+    ;; BSDs start with a length octet and a one-octet family; Linux has a two-octet family.
+    #+(or darwin freebsd) (setf (aref sa 0) size (aref sa 1) family)
+    #-(or darwin freebsd) (put-host-order sa 0 family 2)
+    (put-u16be sa 2 port)
+    (if v6
+        (progn (replace sa address :start1 8)
+               (put-host-order sa 24 scope-id 4))
+        (replace sa address :start1 4))
+    sa))
+
+(defmacro define-sockaddr-call (lisp-name c-name)
+  `(defun ,lisp-name (fd sockaddr)
+     "Returns (values success-p errno)."
+     (sb-sys:with-pinned-objects (sockaddr)
+       (let ((result (sb-alien:alien-funcall
+                      (sb-alien:extern-alien ,c-name
+                                             (function sb-alien:int sb-alien:int
+                                                       sb-sys:system-area-pointer sb-alien:unsigned-int))
+                      fd (sb-sys:vector-sap sockaddr) (length sockaddr))))
+         (if (zerop result)
+             (values t 0)
+             (values nil (sb-alien:get-errno)))))))
+
+(define-sockaddr-call %sys-connect "connect")
+(define-sockaddr-call %sys-bind "bind")
+
+(defun tcp-connect (s address scope-id port stopped-p)
+  "Connect a fresh TCP socket to ADDRESS:PORT.  The connect runs in non-blocking mode,
+so it gives up when STOPPED-P returns true or after :connect-timeout ms (0: only when
+the OS does).  Returns the connected sb-bsd-sockets socket."
+  (let* ((raw (make-tcp-socket address))
+         (fd (sb-bsd-sockets:socket-file-descriptor raw))
+         (ok nil))
+    (flet ((fail (fmt &rest args)
+             (error 'host-unreachable :message (apply #'format nil fmt args))))
+      (unwind-protect
+           (progn
+             (if (not (raw-calls-supported-p))
+                 (sb-bsd-sockets:socket-connect raw address port)
+                 (progn
+                   (setf (sb-bsd-sockets:non-blocking-mode raw) t)
+                   (multiple-value-bind (done errno) (%sys-connect fd (make-sockaddr address port scope-id))
+                     (unless done
+                       (unless (eql errno +einprogress+)
+                         (fail "connect: ~A" (sb-int:strerror errno)))
+                       (let* ((timeout (opt s :connect-timeout))
+                              (deadline (and timeout (plusp timeout) (+ (now-ms) timeout))))
+                         (loop
+                           (when (funcall stopped-p)
+                             (error 'socket-closed :message "Connect cancelled"))
+                           (when (and deadline (>= (now-ms) deadline))
+                             (fail "connect timed out after ~D ms" timeout))
+                           (when (sb-sys:wait-until-fd-usable fd :output 0.1)
+                             (return))))
+                       (let ((err (getsockopt-int fd +sol-socket+ +so-error+)))
+                         (unless (eql err 0)
+                           (fail "connect: ~A" (if err (sb-int:strerror err) "failed"))))))
+                   (setf (sb-bsd-sockets:non-blocking-mode raw) nil)))
+             (apply-tcp-options s raw)
+             (setf ok t)
+             raw)
+        (unless ok
+          (ignore-errors (sb-bsd-sockets:socket-close raw)))))))
+
+(defun tcp-bind (raw address scope-id port endpoint)
+  "Bind RAW to ADDRESS:PORT, signalling ADDRESS-IN-USE or INVALID-ARGUMENT."
+  (if (zerop scope-id)
+      (handler-case (sb-bsd-sockets:socket-bind raw address port)
+        (sb-bsd-sockets:address-in-use-error ()
+          (zerror 'address-in-use "Address in use: ~A" endpoint))
+        (error (c)
+          (zerror 'invalid-argument "Cannot bind ~A: ~A" endpoint c)))
+      (multiple-value-bind (done errno)
+          (%sys-bind (sb-bsd-sockets:socket-file-descriptor raw) (make-sockaddr address port scope-id))
+        (cond (done)
+              ((eql errno +eaddrinuse+) (zerror 'address-in-use "Address in use: ~A" endpoint))
+              (t (zerror 'invalid-argument "Cannot bind ~A: ~A" endpoint (sb-int:strerror errno)))))))
 
 (defun apply-tcp-options (s raw)
   "TCP_NODELAY plus the :tcp-keepalive* options (-1 leaves the OS default alone)."
@@ -145,21 +282,19 @@ their IPv6 address.  Either way a name with only one family of address resolves.
             (when cnt (set-tcp-keepalive-option raw :cnt cnt))
             (when intvl (set-tcp-keepalive-option raw :intvl intvl))))))))
 
-(defun open-raw-connection (s address)
-  "Connect to a parsed :tcp/:ipc address; returns an sb-bsd-sockets socket."
+(defun open-raw-connection (s address &optional (stopped-p (constantly nil)))
+  "Connect to a parsed :tcp/:ipc address; returns an sb-bsd-sockets socket.  For a
+host name each of its addresses is tried in turn."
   (ecase (first address)
     (:tcp
      (destructuring-bind (host port) (rest address)
-       (let* ((addr (resolve-host host (opt s :ipv6)))
-              (raw (make-tcp-socket addr)))
-         (handler-case
-             (progn
-               (sb-bsd-sockets:socket-connect raw addr port)
-               (apply-tcp-options s raw)
-               raw)
-           (error (c)
-             (ignore-errors (sb-bsd-sockets:socket-close raw))
-             (error c))))))
+       (let ((last-error nil))
+         (dolist (candidate (resolve-addresses host (opt s :ipv6))
+                            (error last-error))
+           (handler-case
+               (return (tcp-connect s (car candidate) (cdr candidate) port stopped-p))
+             (socket-closed (c) (error c))
+             (error (c) (setf last-error c)))))))
     (:ipc
      (let ((raw (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
        (handler-case
@@ -190,6 +325,8 @@ their IPv6 address.  Either way a name with only one family of address resolves.
    (ipc-path :initarg :ipc-path :initform nil)
    (thread :initform nil :accessor listener-thread)
    (stopping :initform nil :accessor listener-stopping)
+   (waiting :initform nil :accessor listener-waiting
+            :documentation "True only while the accept thread is blocked waiting for a connection.")
    (mutex :initform (sb-thread:make-mutex :name "zmtp listener") :reader listener-mutex)
    (engines :initform '() :accessor listener-engines)))
 
@@ -198,18 +335,17 @@ their IPv6 address.  Either way a name with only one family of address resolves.
     (ecase (first address)
       (:tcp
        (destructuring-bind (host port) (rest address)
-         (let ((addr (resolve-host host (opt s :ipv6))))
+         (multiple-value-bind (addr scope-id) (resolve-host host (opt s :ipv6))
            (setf raw (make-tcp-socket addr))
            (setf (sb-bsd-sockets:sockopt-reuse-address raw) t)
-           (handler-case (sb-bsd-sockets:socket-bind raw addr port)
-           (sb-bsd-sockets:address-in-use-error ()
-             (sb-bsd-sockets:socket-close raw)
-             (zerror 'address-in-use "Address in use: ~A" endpoint))
-           (error (c)
-             (sb-bsd-sockets:socket-close raw)
-             (zerror 'invalid-argument "Cannot bind ~A: ~A" endpoint c))))
-         (multiple-value-bind (addr bound-port) (sb-bsd-sockets:socket-name raw)
-           (setf name (format nil "tcp://~A" (format-tcp-address addr bound-port))))))
+           (handler-case (tcp-bind raw addr scope-id port endpoint)
+             (error (c)
+               (sb-bsd-sockets:socket-close raw)
+               (error c)))
+           (multiple-value-bind (bound-addr bound-port) (sb-bsd-sockets:socket-name raw)
+             (setf name (format nil "tcp://~A"
+                                (format-tcp-address bound-addr bound-port
+                                                    (nth-value 1 (split-scope host)))))))))
       (:ipc
        (setf ipc-path (second address)
              raw (make-instance 'sb-bsd-sockets:local-socket :type :stream)
@@ -229,20 +365,30 @@ their IPv6 address.  Either way a name with only one family of address resolves.
          (fd (sb-bsd-sockets:socket-file-descriptor raw))
          (s (listener-socket l))
          (ctx (socket-context s)))
-    (unwind-protect
-         (loop until (listener-stopping l)
-               do (when (sb-sys:wait-until-fd-usable fd :input 0.2)
-                    (let ((new (ignore-errors (sb-bsd-sockets:socket-accept raw))))
-                      (unless new
-                        (socket-event s :accept-failed 0 (endpoint-name l)))
-                      (when new
-                        (if (listener-stopping l)
-                            (sb-bsd-sockets:socket-close new)
-                            (listener-start-engine l ctx new))))))
-      (ignore-errors (sb-bsd-sockets:socket-close raw))
-      (when (slot-value l 'ipc-path)
-        (ignore-errors (delete-file (slot-value l 'ipc-path))))
-      (socket-event s :closed fd (endpoint-name l)))))
+    ;; ENDPOINT-STOP wakes this thread by interrupting it.  Interrupts are only
+    ;; let in while it waits for a connection, so they can never cut an accept
+    ;; or an engine start short.  The timeout is only a safety net.
+    (sb-sys:without-interrupts
+      (unwind-protect
+           (catch 'listener-stop
+             (loop until (listener-stopping l)
+                   do (when (progn
+                              (setf (listener-waiting l) t)
+                              (unwind-protect
+                                   (sb-sys:with-local-interrupts
+                                     (sb-sys:wait-until-fd-usable fd :input 5))
+                                (setf (listener-waiting l) nil)))
+                        (let ((new (ignore-errors (sb-bsd-sockets:socket-accept raw))))
+                          (unless new
+                            (socket-event s :accept-failed 0 (endpoint-name l)))
+                          (when new
+                            (if (listener-stopping l)
+                                (sb-bsd-sockets:socket-close new)
+                                (listener-start-engine l ctx new)))))))
+        (ignore-errors (sb-bsd-sockets:socket-close raw))
+        (when (slot-value l 'ipc-path)
+          (ignore-errors (delete-file (slot-value l 'ipc-path))))
+        (socket-event s :closed fd (endpoint-name l))))))
 
 (defun listener-start-engine (l ctx new)
   (setf (sb-bsd-sockets:non-blocking-mode new) nil)
@@ -262,8 +408,13 @@ their IPv6 address.  Either way a name with only one family of address resolves.
 
 (defmethod endpoint-stop ((l listener))
   (setf (listener-stopping l) t)
-  (when (listener-thread l)
-    (sb-thread:join-thread (listener-thread l) :default nil :timeout 2))
+  (let ((thread (listener-thread l)))
+    (when thread
+      (ignore-errors
+       (sb-thread:interrupt-thread thread (lambda ()
+                                            (when (listener-waiting l)
+                                              (throw 'listener-stop nil)))))
+      (sb-thread:join-thread thread :default nil :timeout 6)))
   (dolist (e (sb-thread:with-mutex ((listener-mutex l)) (copy-list (listener-engines l))))
     (engine-stop e)))
 
@@ -297,7 +448,8 @@ their IPv6 address.  Either way a name with only one family of address resolves.
          (ivl (max 1 (or (opt s :reconnect-ivl) 100)))
          (backoff ivl))
     (loop until (session-stopping session)
-          do (let ((raw (handler-case (open-raw-connection s (session-address session))
+          do (let ((raw (handler-case (open-raw-connection s (session-address session)
+                                                           (lambda () (session-stopping session)))
                           (error (c) (debug-log "connect ~A: ~A" (endpoint-name session) c) nil))))
                (when raw
                  (socket-event s :connected (sb-bsd-sockets:socket-file-descriptor raw)

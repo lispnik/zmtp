@@ -227,6 +227,22 @@ try:
             fail("libzmq dropped the connection %d times" % disconnects)
         out("OK heartbeat", last.decode())
 
+    elif SCENARIO == "monitor-decode":
+        # Print libzmq's event numbers, then decode forwarded monitor messages
+        # with pyzmq's own parser until a MONITOR_STOPPED arrives.
+        for name in dir(zmq):
+            if name.startswith("EVENT_") and name not in ("EVENT_ALL", "EVENT_ALL_V1", "EVENT_ALL_V2"):
+                out("CONST", name[len("EVENT_"):], getattr(zmq, name))
+        s = make(zmq.PULL)
+        attach(s)
+        while True:
+            ev = zmq.utils.monitor.parse_monitor_message(s.recv_multipart())
+            name = zmq.Event(ev["event"]).name
+            out("EVENT", name, ev["value"], ev["endpoint"].decode())
+            if name == "MONITOR_STOPPED":
+                break
+        out("OK monitor-decode")
+
     else:
         fail("unknown scenario " + SCENARIO)
 except zmq.Again:

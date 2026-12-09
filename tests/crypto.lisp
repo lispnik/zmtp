@@ -22,6 +22,77 @@
   (is (equalp *shared* (zmtp::x25519 *alice-sk* *bob-pk*)))
   (is (equalp *shared* (zmtp::x25519 *bob-sk* *alice-pk*))))
 
+(test x25519-rfc7748-section-5-2
+  (is (equalp (hex "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+              (zmtp::x25519-scalarmult
+               (hex "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+               (hex "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")))))
+
+(test x25519-rfc7748-iterated
+  ;; k = u = 9; repeatedly k, u := X25519(k, u), k.
+  (let ((k (copy-seq zmtp::+x25519-base-point+))
+        (u (copy-seq zmtp::+x25519-base-point+)))
+    (dotimes (i 1000)
+      (let ((r (zmtp::x25519-scalarmult k u)))
+        (setf u k k r))
+      (when (= i 0)
+        (is (equalp (hex "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079") k))))
+    (is (equalp (hex "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51") k))))
+
+(defun ironclad-x25519 (k u)
+  (ironclad:diffie-hellman (ironclad:make-private-key :curve25519 :x k :y (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                           (ironclad:make-public-key :curve25519 :y u)))
+
+(defun octets-of (byte &optional (low byte) (high byte))
+  (let ((v (make-array 32 :element-type '(unsigned-byte 8) :initial-element byte)))
+    (setf (aref v 0) low (aref v 31) high)
+    v))
+
+(test x25519-matches-ironclad
+  ;; Random scalars against random points and against non-canonical and edge-case
+  ;; u-coordinates: 0, 1, p-1, p, p+1, 2^255-1 and values with the top bit set.
+  (let ((edge (list (octets-of 0) (octets-of 0 1 0) (octets-of #xff #xec #x7f)
+                    (octets-of #xff #xed #x7f) (octets-of #xff #xee #x7f) (octets-of #xff #xff #x7f)
+                    (octets-of #xff) (octets-of #x80) (octets-of 0 9 #x80))))
+    (dotimes (i 150)
+      (let ((k (ironclad:random-data 32))
+            (u (if (< i 100) (ironclad:random-data 32) (nth (mod i (length edge)) edge))))
+        (is (equalp (ironclad-x25519 k u) (zmtp::x25519-scalarmult k u))
+            "scalar ~A, u ~A" k u)))))
+
+(defun disassembly (fn)
+  (with-output-to-string (s) (disassemble fn :stream s)))
+
+(defparameter *x25519-functions* '(zmtp::%x25519 zmtp::fe-invert zmtp::fe-pack zmtp::fe-unpack))
+
+(test x25519-uses-only-machine-arithmetic
+  ;; Generic arithmetic switches to bignums for large values, so its running time
+  ;; depends on the data.  None of it may appear in the compiled field code.
+  (dolist (fn *x25519-functions*)
+    (let ((text (string-upcase (disassembly fn))))
+      (is (not (search "GENERIC" text)) "~A calls generic arithmetic" fn)
+      (is (not (search "BIGNUM" text)) "~A uses bignums" fn))))
+
+#+arm64
+(test x25519-branches-only-on-loop-counters
+  ;; Every compare in the compiled code tests a register against a loop bound.
+  ;; Fixnums are tagged, so the bounds 16, 15, 2 and 4 show as #32, #30, #4 and
+  ;; #8, and CMN #2 tests for -1 (a DOWNTO 0 loop ending).  CMP NULL, #0 is the
+  ;; function return.  A compare on key or point data would show up here as a
+  ;; compare between two registers or against some other constant.
+  (dolist (fn *x25519-functions*)
+    (with-input-from-string (in (disassembly fn))
+      (loop for line = (read-line in nil)
+            while line
+            do (let ((cmp (or (search " CMP " line) (search " CMN " line) (search " TST " line))))
+                 (when cmp
+                   (let* ((end (or (search ";" line :start2 (+ cmp 5)) (length line)))
+                          (operands (string-trim " " (subseq line (+ cmp 5) end)))
+                          (imm (search "#" operands)))
+                     (is (and imm (member (subseq operands imm) '("#32" "#30" "#8" "#4" "#2" "#0")
+                                          :test #'string=))
+                         "~A: unexpected compare ~S" fn operands))))))))
+
 (test x25519-rejects-low-order-point
   (signals zmtp:protocol-error (zmtp::x25519 *alice-sk* (make-array 32 :element-type '(unsigned-byte 8)))))
 

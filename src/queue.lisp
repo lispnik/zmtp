@@ -95,6 +95,7 @@ first item covers the ones that follow it."
   (subscriptions nil)      ; PUB/XPUB: SUBS trie of topics requested by this peer, or NIL
   (in-flight 0 :type fixnum) ; messages popped by an engine writer but not yet flushed
   (immediate nil)          ; ZMQ_IMMEDIATE: only writable while connected
+  (match-mark 0 :type fixnum) ; PUB: last send that queued to this pipe, to queue once per send
   (endpoint nil))
 
 (defun pipe-writable-p (pipe)

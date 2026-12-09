@@ -61,11 +61,16 @@
 ;;; message costs at most one step per byte of its first frame however many
 ;;; topics are subscribed.  A node keeps its children in an alist until there
 ;;; are more than +TRIE-ALIST-MAX+ of them, then in a 256-entry vector.
+;;;
+;;; A PUB socket also keeps one trie for all its peers whose nodes list the
+;;; pipes subscribed to exactly that prefix (libzmq's mtrie), so a message is
+;;; matched against every peer in one walk of its first frame.
 
 (defconstant +trie-alist-max+ 8)
 
 (defstruct (subs (:constructor make-subs ()))
   (count 0 :type fixnum)        ; subscriptions to exactly this prefix
+  (pipes '() :type list)        ; PUB's shared trie: pipes subscribed to exactly this prefix
   (children nil)                ; alist (byte . node) or simple-vector of 256
   (size 0 :type fixnum))        ; root only: number of distinct topics
 
@@ -124,7 +129,8 @@
         ;; Prune the now-useless tail of the path.
         (loop for i from (1- (length topic)) downto 0
               for (child parent) on path
-              while (and (zerop (subs-count child)) (subs-childless-p child))
+              while (and (zerop (subs-count child)) (null (subs-pipes child))
+                         (subs-childless-p child))
               do (subs-remove-child parent (aref topic i)))
         t))))
 
@@ -135,6 +141,43 @@
           do (setf node (subs-child node byte))
              (unless node (return-from sub-count 0)))
     (subs-count node)))
+
+(defun subs-node (subs topic &key create)
+  "The node for exactly TOPIC, or NIL (CREATE makes the missing nodes)."
+  (let ((node subs))
+    (loop for byte across topic
+          do (setf node (or (subs-child node byte)
+                            (and create (subs-add-child node byte (make-subs)))))
+             (unless node (return-from subs-node nil)))
+    node))
+
+(defun mtrie-add (mtrie topic pipe)
+  (push pipe (subs-pipes (subs-node mtrie topic :create t))))
+
+(defun mtrie-remove (mtrie topic pipe)
+  "Remove PIPE from TOPIC's node, pruning nodes that no longer lead anywhere."
+  (let ((path (list mtrie)))
+    (loop for byte across topic
+          do (let ((child (subs-child (first path) byte)))
+               (unless child (return-from mtrie-remove nil))
+               (push child path)))
+    (setf (subs-pipes (first path)) (delete pipe (subs-pipes (first path)) :test #'eq))
+    (loop for i from (1- (length topic)) downto 0
+          for (child parent) on path
+          while (and (zerop (subs-count child)) (null (subs-pipes child))
+                     (subs-childless-p child))
+          do (subs-remove-child parent (aref topic i)))
+    t))
+
+(defun mtrie-map-matches (fn mtrie frame)
+  "Call FN on every pipe subscribed to a prefix of FRAME (a pipe subscribed to
+several such prefixes is passed once for each)."
+  (let ((node mtrie))
+    (dolist (p (subs-pipes node)) (funcall fn p))
+    (loop for byte across frame
+          do (setf node (subs-child node byte))
+             (unless node (return))
+             (dolist (p (subs-pipes node)) (funcall fn p)))))
 
 (defun sub-match-p (subs frame)
   "True if some subscribed topic is a prefix of FRAME."
@@ -339,7 +382,9 @@
 
 ;;; PUB / XPUB
 
-(defclass pub-socket (socket) ())
+(defclass pub-socket (socket)
+  ((mtrie :initform (make-subs) :reader pub-mtrie)
+   (send-mark :initform 0 :type fixnum)))
 
 (defclass xpub-socket (pub-socket)
   ((up-queue :initform '())
@@ -349,9 +394,12 @@
 
 (defmethod note-subscription ((s pub-socket) pipe subscribe-p topic msg)
   (declare (ignore msg))
+  ;; The pipe's own trie counts references; the shared trie changes on the edges.
   (if subscribe-p
-      (sub-add (pipe-subs pipe) topic)
-      (sub-remove (pipe-subs pipe) topic)))
+      (when (sub-add (pipe-subs pipe) topic)
+        (mtrie-add (pub-mtrie s) topic pipe))
+      (when (sub-remove (pipe-subs pipe) topic)
+        (mtrie-remove (pub-mtrie s) topic pipe))))
 
 (defmethod note-subscription ((s xpub-socket) pipe subscribe-p topic msg)
   (with-slots (up-queue topics) s
@@ -368,7 +416,11 @@
 (defun process-subscriptions (s)
   "Consume subscribe/cancel messages that peers have sent to a PUB/XPUB socket."
   (dolist (p (socket-pipes s))
-    (loop
+    ;; Reading the count without the queue's lock is safe: a message that lands
+    ;; just after the check is picked up on the next call, as it would have been
+    ;; had it arrived a moment later.
+    (unless (mqueue-empty-p (pipe-in p))
+     (loop
       (multiple-value-bind (msg found) (mqueue-pop (pipe-in p))
         (unless found (return))
         (if (subscription-message-p msg)
@@ -376,10 +428,15 @@
               (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) msg))
             (when (typep s 'xpub-socket)
               (setf (slot-value s 'up-queue)
-                    (append (slot-value s 'up-queue) (list msg))))))))
+                    (append (slot-value s 'up-queue) (list msg)))))))))
   (reap-pipes s))
 
 (defun drop-pipe-subscriptions (s pipe)
+  (when (pipe-subscriptions pipe)
+    (map-subs (lambda (topic count)
+                (declare (ignore count))
+                (mtrie-remove (pub-mtrie s) topic pipe))
+              (pipe-subscriptions pipe)))
   (when (and (typep s 'xpub-socket) (pipe-subscriptions pipe))
     (with-slots (up-queue topics) s
       (map-subs (lambda (topic count)
@@ -394,12 +451,14 @@
 
 (defmethod xsend ((s pub-socket) msg)
   (process-subscriptions s)
-  (let ((topic-frame (first msg)))
-    (dolist (p (socket-pipes s))
-      (when (and (pipe-connected p) (not (pipe-terminated p))
-                 (pipe-subscriptions p)
-                 (sub-match-p (pipe-subscriptions p) topic-frame))
-        (mqueue-push (pipe-out p) msg))))
+  (let ((mark (setf (slot-value s 'send-mark)
+                    (logand (1+ (slot-value s 'send-mark)) most-positive-fixnum))))
+    (mtrie-map-matches (lambda (p)
+                         (when (and (/= (pipe-match-mark p) mark)
+                                    (pipe-connected p) (not (pipe-terminated p)))
+                           (setf (pipe-match-mark p) mark)
+                           (mqueue-push (pipe-out p) msg)))
+                       (pub-mtrie s) (first msg)))
   t)
 
 (defmethod xrecv ((s pub-socket)) (not-supported s "recv"))

@@ -186,6 +186,60 @@
         (is (uiop:string-prefix-p "topic" (zmtp:recv-string sub))))
       (is-ok peer))))
 
+;;; Monitor events: libzmq's numbering and libzmq's (pyzmq's) decoder
+
+(defun peer-lines-with (peer prefix)
+  (loop for line in (reverse (peer-lines peer))
+        when (uiop:string-prefix-p prefix line)
+          collect (uiop:split-string (subseq line (1+ (length prefix))) :separator " ")))
+
+(defun libzmq-event-name (keyword)
+  (substitute #\_ #\- (symbol-name keyword)))
+
+(test monitor-events-decoded-by-libzmq
+  (with-ctx ()
+    (let* ((peer (start-peer "monitor-decode" "bind"))
+           (forward (sock :push))
+           (server (sock :rep))
+           (mon (sock :pair))
+           (client (sock :req)))
+      (zmtp:connect forward (peer-endpoint peer))
+      (zmtp:socket-monitor server "inproc://interop-monitor")
+      (zmtp:connect mon "inproc://interop-monitor")
+      (let ((ep (zmtp:bind server "tcp://127.0.0.1:*")))
+        (zmtp:connect client ep)
+        (zmtp:send client "hi")
+        (zmtp:recv server)
+        (zmtp:close client :linger 0)
+        (sleep 0.2)
+        (zmtp:close server :linger 0)     ; emits :closed and :monitor-stopped
+        ;; Forward every event message, untouched, for pyzmq to decode.
+        (let ((sent '()))
+          (loop for frames = (zmtp:recv-multipart mon)
+                do (zmtp:send-multipart forward frames)
+                   (push (multiple-value-list (zmtp::decode-monitor-event (first frames))) sent)
+                until (eq (first (first sent)) :monitor-stopped))
+          (setf sent (nreverse sent))
+          (is-ok peer)
+          ;; Our numbering is libzmq's.
+          (let ((constants (peer-lines-with peer "CONST")))
+            (loop for (keyword . number) in zmtp::+monitor-events+
+                  do (let ((theirs (find (libzmq-event-name keyword) constants
+                                         :key #'first :test #'string=)))
+                       (is (and theirs (= number (parse-integer (second theirs))))
+                           "~A: ours ~D, libzmq ~A" keyword number (second theirs)))))
+          ;; pyzmq decodes what we sent into the same events, values and endpoints.
+          (let ((decoded (peer-lines-with peer "EVENT")))
+            (is (= (length sent) (length decoded)))
+            (loop for (event value) in sent
+                  for (name their-value their-endpoint) in decoded
+                  do (is (string= (libzmq-event-name event) name))
+                     (is (= value (parse-integer their-value)))
+                     (unless (eq event :monitor-stopped)
+                       (is (string= ep their-endpoint))))
+            (is (equal '("LISTENING" "ACCEPTED" "HANDSHAKE_SUCCEEDED" "DISCONNECTED" "CLOSED" "MONITOR_STOPPED")
+                       (mapcar #'first decoded)))))))))
+
 ;;; Pipeline with long frames
 
 (test lisp-push-to-libzmq-pull
