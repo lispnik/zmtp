@@ -108,6 +108,34 @@
   (is (= 16 (length (zmtp::resolve-host "*" t))))
   (is (string= "[::1]:80" (zmtp::format-tcp-address (zmtp::resolve-host "::1") 80))))
 
+(test host-name-address-family-choice
+  (let ((v4 (list #(10 0 0 1) #(10 0 0 2)))
+        (v6 (list (zmtp::parse-ipv6 "2001:db8::1"))))
+    (is (equalp #(10 0 0 1) (zmtp::choose-address v4 v6 nil)) "IPv4 preferred by default")
+    (is (equalp (first v6) (zmtp::choose-address v4 v6 t)) "IPv6 preferred with :ipv6")
+    (is (equalp (first v6) (zmtp::choose-address '() v6 nil)) "IPv6-only name still resolves")
+    (is (equalp #(10 0 0 1) (zmtp::choose-address v4 '() t)) "IPv4-only name still resolves")
+    (is (null (zmtp::choose-address '() '() t))))
+  (signals zmtp:invalid-argument (zmtp::resolve-host "no-such-host.invalid")))
+
+(defun localhost-has-ipv6-p ()
+  (and (ipv6-loopback-p)
+       (ignore-errors (nth-value 1 (zmtp::lookup-host "localhost")))))
+
+(test ipv6-host-name-connect
+  (if (not (localhost-has-ipv6-p))
+      (skip "localhost has no IPv6 address on this machine")
+      (with-ctx ()
+        (is (= 16 (length (zmtp::resolve-host "localhost" t))))
+        (is (= 4 (length (zmtp::resolve-host "localhost"))))
+        ;; The listener is on ::1 only, so this works only if the name resolved to IPv6.
+        (let* ((pull (sock :pull)) (push (sock :push :ipv6 t))
+               (ep (bind pull "tcp://[::1]:*"))
+               (port (subseq ep (1+ (position #\: ep :from-end t)))))
+          (connect push (format nil "tcp://localhost:~A" port))
+          (send push "by name over v6")
+          (is (string= "by name over v6" (recv-string pull)))))))
+
 (test ipv6-loopback-req-rep
   (if (not (ipv6-loopback-p))
       (skip "No IPv6 loopback on this machine")

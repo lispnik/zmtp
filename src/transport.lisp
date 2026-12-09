@@ -54,15 +54,31 @@
        (every (lambda (c) (or (digit-char-p c 16) (find c ":."))) host)
        (ignore-errors (sb-bsd-sockets:make-inet6-address host))))
 
+(defun choose-address (v4-addresses v6-addresses ipv6)
+  "Pick the address to use from a name lookup's IPv4 and IPv6 results: the first of
+the preferred family (IPv6 when IPV6 is set, else IPv4), or else the first of the other."
+  (let ((preferred (if ipv6 v6-addresses v4-addresses))
+        (other (if ipv6 v4-addresses v6-addresses)))
+    (or (first preferred) (first other))))
+
+(defun lookup-host (host)
+  "Resolve the name HOST.  Returns (values ipv4-addresses ipv6-addresses), either possibly empty."
+  (multiple-value-bind (v4 v6) (sb-bsd-sockets:get-host-by-name host)
+    (values (and v4 (sb-bsd-sockets:host-ent-addresses v4))
+            (and v6 (sb-bsd-sockets:host-ent-addresses v6)))))
+
 (defun resolve-host (host &optional ipv6)
-  "Address vector for HOST: 4 elements for IPv4, 16 for IPv6.  The wildcard is the
-IPv6 one when IPV6 (the :ipv6 socket option) is set.  Host names resolve to IPv4."
+  "Address vector for HOST: 4 elements for IPv4, 16 for IPv6.  IPV6 is the :ipv6
+socket option: it makes the wildcard the IPv6 one, and makes host names prefer
+their IPv6 address.  Either way a name with only one family of address resolves."
   (cond ((or (string= host "*") (string= host ""))
          (if ipv6 (make-array 16 :initial-element 0) (vector 0 0 0 0)))
         ((parse-ipv4 host))
         ((parse-ipv6 host))
-        (t (handler-case (sb-bsd-sockets:host-ent-address (sb-bsd-sockets:get-host-by-name host))
-             (error () (zerror 'invalid-argument "Cannot resolve host ~S" host))))))
+        (t (or (handler-case (multiple-value-bind (v4 v6) (lookup-host host)
+                               (choose-address v4 v6 ipv6))
+                 (error () nil))
+               (zerror 'invalid-argument "Cannot resolve host ~S" host)))))
 
 (defun make-tcp-socket (address)
   (make-instance (if (= (length address) 16)

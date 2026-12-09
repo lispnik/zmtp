@@ -89,7 +89,10 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
   DEALER, PUSH, PULL, PUB and SUB, and is meant for single-frame messages. Set it before
   `bind`/`connect`.
 - `:ipv6` — `tcp://*:port` binds the IPv6 wildcard (`[::]`), which on most systems also
-  accepts IPv4. Bracketed IPv6 literals work with or without it.
+  accepts IPv4, and host names use their IPv6 address when they have one. Without it,
+  host names use their IPv4 address. Either way a name with addresses of only one family
+  resolves to that family (libzmq instead fails on IPv6-only names without `ZMQ_IPV6`).
+  Bracketed IPv6 literals work with or without it.
 
 Monitor events:
 
@@ -162,7 +165,7 @@ z85        RFC 32
   TCP, heartbeats, handshake timeout against a silent peer, maxmsgsize, unbind/rebind, and
   context termination waking blocked calls.
 - **Features**: the subscription trie (including 5,000 topics and PUB/SUB with 3,000
-  subscriptions), IPv6 loopback and wildcard binds, monitor events for the server and
+  subscriptions), IPv6 loopback and wildcard binds, connecting to a host name over IPv6, monitor events for the server and
   client lifecycle, retries and authentication failures, `:immediate`, `:conflate`, and
   keepalive options reaching the kernel. The IPv6 tests are skipped on machines without
   an IPv6 loopback.
@@ -180,8 +183,8 @@ msg/s over inproc and 1 to 1.5 million msg/s over TCP loopback.
 ## Limitations
 
 - SBCL only: it uses `sb-bsd-sockets`, `sb-thread` and `sb-sys`.
-- Host names resolve to IPv4 only; IPv6 needs a literal address, and scoped addresses
-  (`fe80::1%en0`) are not supported. Connects use blocking DNS lookup and `connect()`.
+- Scoped IPv6 addresses (`fe80::1%en0`) are not supported. Only the first address of a
+  host name is tried, and connects use blocking DNS lookup and `connect()`.
 - Peers must speak ZMTP 3.x. ZMTP 1.0/2.0 (libzmq < 3.2) is not supported.
 - ZAP is an in-process Lisp hook (`:zap-handler`). The `inproc://zeromq.zap.01` REQ/REP
   protocol is not implemented.
