@@ -17,8 +17,13 @@
                  (zerror 'invalid-argument "TCP endpoint needs host:port: ~S" endpoint))
                (let ((host (subseq rest 0 colon))
                      (port-string (subseq rest (1+ colon))))
+                 ;; IPv6 literals are bracketed: tcp://[::1]:5555
                  (when (and (plusp (length host)) (char= (char host 0) #\[))
-                   (zerror 'not-supported "IPv6 endpoints are not supported: ~S" endpoint))
+                   (unless (and (> (length host) 2)
+                                (char= (char host (1- (length host))) #\])
+                                (parse-ipv6 (subseq host 1 (1- (length host)))))
+                     (zerror 'invalid-argument "Bad IPv6 address in ~S" endpoint))
+                   (setf host (subseq host 1 (1- (length host)))))
                  (list :tcp host
                        (if (string= port-string "*")
                            0
@@ -43,22 +48,98 @@
     (when (and (= (length parts) 4) (every (lambda (p) (<= 0 p 255)) parts))
       (coerce parts '(vector (unsigned-byte 8))))))
 
-(defun resolve-host (host)
-  (cond ((or (string= host "*") (string= host "")) (vector 0 0 0 0))
+(defun parse-ipv6 (host)
+  "HOST as a 16-element address vector if it is an IPv6 literal (no scope id), else NIL."
+  (and (find #\: host)
+       (every (lambda (c) (or (digit-char-p c 16) (find c ":."))) host)
+       (ignore-errors (sb-bsd-sockets:make-inet6-address host))))
+
+(defun resolve-host (host &optional ipv6)
+  "Address vector for HOST: 4 elements for IPv4, 16 for IPv6.  The wildcard is the
+IPv6 one when IPV6 (the :ipv6 socket option) is set.  Host names resolve to IPv4."
+  (cond ((or (string= host "*") (string= host ""))
+         (if ipv6 (make-array 16 :initial-element 0) (vector 0 0 0 0)))
         ((parse-ipv4 host))
+        ((parse-ipv6 host))
         (t (handler-case (sb-bsd-sockets:host-ent-address (sb-bsd-sockets:get-host-by-name host))
              (error () (zerror 'invalid-argument "Cannot resolve host ~S" host))))))
 
-(defun open-raw-connection (address)
+(defun make-tcp-socket (address)
+  (make-instance (if (= (length address) 16)
+                     'sb-bsd-sockets:inet6-socket
+                     'sb-bsd-sockets:inet-socket)
+                 :type :stream :protocol :tcp))
+
+(defun format-tcp-address (address port)
+  (if (= (length address) 16)
+      (format nil "[~A]:~D" (sb-bsd-sockets::unparse-inet6-address address) port)
+      (format nil "~{~D~^.~}:~D" (coerce address 'list) port)))
+
+;;; TCP keepalive tuning.  sb-bsd-sockets only exposes these on Linux, so they
+;;; are set with setsockopt(2) directly; the option numbers differ per OS.
+
+(defconstant +ipproto-tcp+ 6)
+
+(defparameter +tcp-keepalive-options+
+  #+linux '(:idle 4 :intvl 5 :cnt 6)
+  #+darwin '(:idle #x10 :intvl #x101 :cnt #x102)
+  #+freebsd '(:idle 256 :intvl 512 :cnt 1024)
+  #-(or linux darwin freebsd) '()
+  "setsockopt names for the keepalive idle time, probe interval and probe count.")
+
+(defun set-tcp-keepalive-option (raw which value)
+  "Set keepalive parameter WHICH (:idle :intvl :cnt) on RAW.  Returns T on success."
+  (let ((name (getf +tcp-keepalive-options+ which)))
+    (and name
+         (sb-alien:with-alien ((v sb-alien:int value))
+           (zerop (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "setsockopt"
+                                          (function sb-alien:int sb-alien:int sb-alien:int sb-alien:int
+                                                    (* sb-alien:int) sb-alien:unsigned-int))
+                   (sb-bsd-sockets:socket-file-descriptor raw) +ipproto-tcp+ name
+                   (sb-alien:addr v) (sb-alien:alien-size sb-alien:int :bytes)))))))
+
+(defun tcp-keepalive-option (raw which)
+  "Current value of keepalive parameter WHICH on RAW, or NIL if it cannot be read."
+  (let ((name (getf +tcp-keepalive-options+ which)))
+    (and name
+         (sb-alien:with-alien ((v sb-alien:int 0)
+                               (len sb-alien:unsigned-int (sb-alien:alien-size sb-alien:int :bytes)))
+           (and (zerop (sb-alien:alien-funcall
+                        (sb-alien:extern-alien "getsockopt"
+                                               (function sb-alien:int sb-alien:int sb-alien:int sb-alien:int
+                                                         (* sb-alien:int) (* sb-alien:unsigned-int)))
+                        (sb-bsd-sockets:socket-file-descriptor raw) +ipproto-tcp+ name
+                        (sb-alien:addr v) (sb-alien:addr len)))
+                v)))))
+
+(defun apply-tcp-options (s raw)
+  "TCP_NODELAY plus the :tcp-keepalive* options (-1 leaves the OS default alone)."
+  (when (typep raw '(or sb-bsd-sockets:inet-socket sb-bsd-sockets:inet6-socket))
+    (ignore-errors (setf (sb-bsd-sockets:sockopt-tcp-nodelay raw) t))
+    (let ((keepalive (opt s :tcp-keepalive)))
+      (when (member keepalive '(0 1))
+        (ignore-errors (setf (sb-bsd-sockets:sockopt-keep-alive raw) (= keepalive 1))))
+      (when (eql keepalive 1)
+        (flet ((positive (key) (let ((v (opt s key))) (and (integerp v) (plusp v) v))))
+          (let ((idle (positive :tcp-keepalive-idle))
+                (cnt (positive :tcp-keepalive-cnt))
+                (intvl (positive :tcp-keepalive-intvl)))
+            (when idle (set-tcp-keepalive-option raw :idle idle))
+            (when cnt (set-tcp-keepalive-option raw :cnt cnt))
+            (when intvl (set-tcp-keepalive-option raw :intvl intvl))))))))
+
+(defun open-raw-connection (s address)
   "Connect to a parsed :tcp/:ipc address; returns an sb-bsd-sockets socket."
   (ecase (first address)
     (:tcp
      (destructuring-bind (host port) (rest address)
-       (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+       (let* ((addr (resolve-host host (opt s :ipv6)))
+              (raw (make-tcp-socket addr)))
          (handler-case
              (progn
-               (sb-bsd-sockets:socket-connect raw (resolve-host host) port)
-               (setf (sb-bsd-sockets:sockopt-tcp-nodelay raw) t)
+               (sb-bsd-sockets:socket-connect raw addr port)
+               (apply-tcp-options s raw)
                raw)
            (error (c)
              (ignore-errors (sb-bsd-sockets:socket-close raw))
@@ -101,17 +182,18 @@
     (ecase (first address)
       (:tcp
        (destructuring-bind (host port) (rest address)
-         (setf raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
-         (setf (sb-bsd-sockets:sockopt-reuse-address raw) t)
-         (handler-case (sb-bsd-sockets:socket-bind raw (resolve-host host) port)
+         (let ((addr (resolve-host host (opt s :ipv6))))
+           (setf raw (make-tcp-socket addr))
+           (setf (sb-bsd-sockets:sockopt-reuse-address raw) t)
+           (handler-case (sb-bsd-sockets:socket-bind raw addr port)
            (sb-bsd-sockets:address-in-use-error ()
              (sb-bsd-sockets:socket-close raw)
              (zerror 'address-in-use "Address in use: ~A" endpoint))
            (error (c)
              (sb-bsd-sockets:socket-close raw)
-             (zerror 'invalid-argument "Cannot bind ~A: ~A" endpoint c)))
+             (zerror 'invalid-argument "Cannot bind ~A: ~A" endpoint c))))
          (multiple-value-bind (addr bound-port) (sb-bsd-sockets:socket-name raw)
-           (setf name (format nil "tcp://~{~D~^.~}:~D" (coerce addr 'list) bound-port)))))
+           (setf name (format nil "tcp://~A" (format-tcp-address addr bound-port))))))
       (:ipc
        (setf ipc-path (second address)
              raw (make-instance 'sb-bsd-sockets:local-socket :type :stream)
@@ -135,20 +217,25 @@
          (loop until (listener-stopping l)
                do (when (sb-sys:wait-until-fd-usable fd :input 0.2)
                     (let ((new (ignore-errors (sb-bsd-sockets:socket-accept raw))))
+                      (unless new
+                        (socket-event s :accept-failed 0 (endpoint-name l)))
                       (when new
                         (if (listener-stopping l)
                             (sb-bsd-sockets:socket-close new)
                             (listener-start-engine l ctx new))))))
       (ignore-errors (sb-bsd-sockets:socket-close raw))
       (when (slot-value l 'ipc-path)
-        (ignore-errors (delete-file (slot-value l 'ipc-path)))))))
+        (ignore-errors (delete-file (slot-value l 'ipc-path))))
+      (socket-event s :closed fd (endpoint-name l)))))
 
 (defun listener-start-engine (l ctx new)
   (setf (sb-bsd-sockets:non-blocking-mode new) nil)
-  (when (typep new 'sb-bsd-sockets:inet-socket)
-    (ignore-errors (setf (sb-bsd-sockets:sockopt-tcp-nodelay new) t)))
+  (apply-tcp-options (listener-socket l) new)
+  (socket-event (listener-socket l) :accepted (sb-bsd-sockets:socket-file-descriptor new)
+                (endpoint-name l))
   (let ((e (make-instance 'engine :socket (listener-socket l) :conn (make-conn new)
-                                  :sig (make-signaler "engine"))))
+                                  :sig (make-signaler "engine")
+                                  :endpoint (endpoint-name l))))
     (sb-thread:with-mutex ((listener-mutex l))
       (push e (listener-engines l)))
     (context-spawn ctx "zmtp connection"
@@ -169,6 +256,8 @@
     (setf (listener-thread l)
           (context-spawn (socket-context s) "zmtp listener" (lambda () (listener-accept-loop l))))
     (register-endpoint s l)
+    (socket-event s :listening (sb-bsd-sockets:socket-file-descriptor (listener-raw l))
+                  (endpoint-name l))
     (endpoint-name l)))
 
 ;;; Session (connect side of tcp/ipc): owns a persistent pipe, reconnects.
@@ -192,13 +281,16 @@
          (ivl (max 1 (or (opt s :reconnect-ivl) 100)))
          (backoff ivl))
     (loop until (session-stopping session)
-          do (let ((raw (handler-case (open-raw-connection (session-address session))
+          do (let ((raw (handler-case (open-raw-connection s (session-address session))
                           (error (c) (debug-log "connect ~A: ~A" (endpoint-name session) c) nil))))
                (when raw
+                 (socket-event s :connected (sb-bsd-sockets:socket-file-descriptor raw)
+                               (endpoint-name session))
                  (let ((e (make-instance 'engine :socket s :conn (make-conn raw)
                                                  :sig (session-sig session)
                                                  :pipe (session-pipe session)
-                                                 :session session)))
+                                                 :session session
+                                                 :endpoint (endpoint-name session))))
                    (with-signaler-locked ((session-sig session))
                      (setf (session-engine session) e))
                    (if (session-stopping session)
@@ -211,6 +303,7 @@
                (when (eql (opt s :reconnect-ivl) -1)
                  (return))
                (unless (session-stopping session)
+                 (socket-event s :connect-retried backoff (endpoint-name session))
                  (session-sleep session backoff)
                  (let ((max-ivl (opt s :reconnect-ivl-max)))
                    (when (and max-ivl (> max-ivl ivl))
@@ -228,7 +321,7 @@
 
 (defun connect-endpoint (s endpoint address)
   (let* ((session (make-instance 'session :socket s :name endpoint :address address))
-         (pipe (socket-make-pipe s (session-sig session))))
+         (pipe (socket-make-pipe s (session-sig session) :immediate t)))
     (setf (pipe-owner pipe) session
           (pipe-endpoint pipe) endpoint
           (session-pipe session) pipe)
@@ -295,6 +388,10 @@
           (mqueue-writer-signal (pipe-in cpipe)) (socket-sig binder)
           (mqueue-hwm (pipe-in cpipe)) (sum-hwm (opt binder :sndhwm) (opt connecter :rcvhwm))
           (mqueue-hwm (pipe-out cpipe)) (sum-hwm (opt connecter :sndhwm) (opt binder :rcvhwm))
+          (mqueue-conflate (pipe-in cpipe)) (or (mqueue-conflate (pipe-in cpipe))
+                                                (socket-conflate-p binder))
+          (mqueue-conflate (pipe-out cpipe)) (or (mqueue-conflate (pipe-out cpipe))
+                                                 (socket-conflate-p binder))
           (link-binder link) binder
           (link-bpipe link) bpipe)
     (let ((ok (and (compatible-socket-types-p (socket-type binder) (socket-type connecter))
@@ -329,8 +426,9 @@
 
 (defun inproc-connect (s endpoint name)
   (let* ((ctx (socket-context s))
-         (q-out (make-mqueue :hwm (opt s :sndhwm) :writer-signal (socket-sig s)))
-         (q-in (make-mqueue :hwm (opt s :rcvhwm) :reader-signal (socket-sig s)))
+         (conflate (socket-conflate-p s))
+         (q-out (make-mqueue :hwm (opt s :sndhwm) :writer-signal (socket-sig s) :conflate conflate))
+         (q-in (make-mqueue :hwm (opt s :rcvhwm) :reader-signal (socket-sig s) :conflate conflate))
          (cpipe (make-pipe :in q-in :out q-out :endpoint endpoint))
          (link (make-instance 'inproc-link :name name :connecter s :cpipe cpipe))
          binder)

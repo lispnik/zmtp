@@ -24,7 +24,9 @@
 
 (define-condition handshake-error (protocol-error)
   ((reply :initarg :reply :initform nil :reader handshake-error-reply
-          :documentation "Command body to send to the peer before closing (e.g. ERROR)."))
+          :documentation "Command body to send to the peer before closing (e.g. ERROR).")
+   (auth :initarg :auth :initform nil :reader handshake-error-auth
+         :documentation "True when the failure is an authentication rejection, by us or by the peer."))
   (:default-initargs :code :ehandshake))
 
 (defun zerror (type &optional fmt &rest args)

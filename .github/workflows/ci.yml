@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install SBCL and pyzmq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl python3-zmq
+
+      - name: Install Quicklisp and Lisp dependencies
+        run: |
+          curl -fsSO https://beta.quicklisp.org/quicklisp.lisp
+          sbcl --non-interactive --load quicklisp.lisp \
+               --eval '(quicklisp-quickstart:install)' \
+               --eval '(ql:quickload (list "ironclad" "fiveam"))'
+
+      - name: Unit and integration tests
+        run: |
+          sbcl --non-interactive --load ~/quicklisp/setup.lisp \
+               --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
+               --eval '(asdf:test-system "zmtp")'
+
+      - name: Interop tests against libzmq
+        run: |
+          python3 -c 'import zmq; print("libzmq", zmq.zmq_version(), "pyzmq", zmq.__version__)'
+          sbcl --non-interactive --load ~/quicklisp/setup.lisp \
+               --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
+               --eval '(asdf:test-system "zmtp/interop")'

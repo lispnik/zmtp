@@ -18,6 +18,7 @@
                              (:file "mechanism")
                              (:file "queue")
                              (:file "socket")
+                             (:file "monitor")
                              (:file "patterns")
                              (:file "engine")
                              (:file "transport")
@@ -26,7 +27,7 @@
 
 (asdf:defsystem "zmtp/tests"
   :description "Unit and integration tests for zmtp."
-  :depends-on ("zmtp" "fiveam" "sb-posix")
+  :depends-on ("zmtp" "fiveam" "sb-posix" "sb-bsd-sockets")
   :serial t
   :components ((:module "tests"
                 :serial t
@@ -34,7 +35,8 @@
                              (:file "crypto")
                              (:file "wire")
                              (:file "mechanism")
-                             (:file "sockets"))))
+                             (:file "sockets")
+                             (:file "features"))))
   :perform (test-op (o c)
              (unless (uiop:symbol-call :fiveam :run! :zmtp)
                (error "zmtp tests failed"))))

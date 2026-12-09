@@ -13,6 +13,7 @@
    #:socket-option #:subscribe #:unsubscribe
    #:send #:recv #:recv-string #:send-multipart #:recv-multipart
    #:poll #:proxy
+   #:socket-monitor #:recv-event
    ;; curve / z85
    #:z85-encode #:z85-decode #:curve-keypair #:curve-public
    ;; conditions

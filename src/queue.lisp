@@ -6,36 +6,50 @@
 
 (in-package #:zmtp)
 
-(defstruct (mqueue (:constructor make-mqueue (&key (hwm 1000) reader-signal writer-signal)))
+(defstruct (mqueue (:constructor make-mqueue (&key (hwm 1000) reader-signal writer-signal conflate)))
   (mutex (sb-thread:make-mutex :name "zmtp queue"))
   (head '() :type list)
   (tail '() :type list)
   (count 0 :type fixnum)
   (hwm 1000 :type fixnum)
+  (conflate nil)           ; keep only the newest message (ZMQ_CONFLATE)
   (reader-signal nil)
   (writer-signal nil))
 
 (defun mqueue-full-p (q)
   (let ((hwm (mqueue-hwm q)))
-    (and (plusp hwm) (>= (mqueue-count q) hwm))))
+    (and (plusp hwm) (not (mqueue-conflate q)) (>= (mqueue-count q) hwm))))
 
 (defun mqueue-empty-p (q)
   (zerop (mqueue-count q)))
 
 (defun mqueue-push (q item &key force)
   "Append ITEM unless the queue is at its high-water mark (FORCE ignores it).
-Returns T if queued."
-  (let ((pushed nil))
+A conflating queue instead replaces whatever it holds.  Returns T if queued.
+
+The reader is only notified when the queue goes from empty to non-empty: a
+reader never sleeps while the queue has items, and every reader re-checks the
+queue under its own signaler's mutex before it sleeps, so the wakeup for the
+first item covers the ones that follow it."
+  (let ((pushed nil) (wake nil))
     (sb-thread:with-mutex ((mqueue-mutex q))
-      (when (or force (not (mqueue-full-p q)))
-        (let ((cell (list item)))
-          (if (mqueue-head q)
-              (setf (cdr (mqueue-tail q)) cell)
-              (setf (mqueue-head q) cell))
-          (setf (mqueue-tail q) cell)
-          (incf (mqueue-count q))
-          (setf pushed t))))
-    (when pushed
+      (cond ((mqueue-conflate q)
+             (let ((cell (list item)))
+               (setf wake (null (mqueue-head q))
+                     (mqueue-head q) cell
+                     (mqueue-tail q) cell
+                     (mqueue-count q) 1
+                     pushed t)))
+            ((or force (not (mqueue-full-p q)))
+             (let ((cell (list item)))
+               (if (mqueue-head q)
+                   (setf (cdr (mqueue-tail q)) cell)
+                   (setf (mqueue-head q) cell
+                         wake t))
+               (setf (mqueue-tail q) cell)
+               (incf (mqueue-count q))
+               (setf pushed t)))))
+    (when wake
       (notify (mqueue-reader-signal q)))
     pushed))
 
@@ -78,12 +92,14 @@ Returns T if queued."
   (connected nil)          ; peer handshake complete (or inproc)
   (terminated nil)         ; no more traffic; removed once IN drains
   (owner nil)              ; session / engine / inproc peer pipe, for teardown
-  (subscriptions '())      ; PUB/XPUB: alist (topic . count) requested by this peer
+  (subscriptions nil)      ; PUB/XPUB: SUBS trie of topics requested by this peer, or NIL
   (in-flight 0 :type fixnum) ; messages popped by an engine writer but not yet flushed
+  (immediate nil)          ; ZMQ_IMMEDIATE: only writable while connected
   (endpoint nil))
 
 (defun pipe-writable-p (pipe)
   (and (not (pipe-terminated pipe))
+       (or (pipe-connected pipe) (not (pipe-immediate pipe)))
        (not (mqueue-full-p (pipe-out pipe)))))
 
 (defun pipe-readable-p (pipe)

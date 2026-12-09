@@ -23,9 +23,9 @@
 
 (defun peer-address-string (raw)
   (or (ignore-errors
-       (when (typep raw 'sb-bsd-sockets:inet-socket)
+       (when (typep raw '(or sb-bsd-sockets:inet-socket sb-bsd-sockets:inet6-socket))
          (multiple-value-bind (addr port) (sb-bsd-sockets:socket-peername raw)
-           (format nil "~{~D~^.~}:~D" (coerce addr 'list) port))))
+           (format-tcp-address addr port))))
       ""))
 
 (defun make-conn (raw)
@@ -64,6 +64,7 @@
    (sig :initarg :sig :reader engine-sig)
    (pipe :initarg :pipe :initform nil :accessor engine-pipe)
    (session :initarg :session :initform nil :reader engine-session)
+   (endpoint :initarg :endpoint :initform "" :reader engine-endpoint)
    (mechanism :initform nil :accessor engine-mechanism)
    (peer-minor :initform 1 :accessor engine-peer-minor)
    (state :initform :handshake :accessor engine-state)
@@ -82,6 +83,9 @@
     (setf (engine-stopping e) t)
     (notify (engine-sig e)))
   (conn-shutdown (engine-conn e)))
+
+(defun engine-event (e event &optional (value 0))
+  (socket-event (engine-socket e) event value (engine-endpoint e)))
 
 (defun engine-send-command (e body)
   "Write a command frame from the reader thread (handshake only)."
@@ -308,8 +312,17 @@
     (unwind-protect
          (handler-case
              (progn
-               (engine-handshake e)
+               (handler-case (engine-handshake e)
+                 (error (c)
+                   (engine-event e (typecase c
+                                     (handshake-error (if (handshake-error-auth c)
+                                                          :handshake-failed-auth
+                                                          :handshake-failed-protocol))
+                                     (protocol-error :handshake-failed-protocol)
+                                     (t :handshake-failed-no-detail)))
+                   (error c)))
                (engine-attach e)
+               (engine-event e :handshake-succeeded)
                (engine-read-loop e))
            (end-of-file () nil)
            (error (c) (debug-log "reader: ~A" c)))
@@ -317,6 +330,7 @@
       (when (engine-writer e)
         (sb-thread:join-thread (engine-writer e) :default nil :timeout 5))
       (conn-close (engine-conn e))
+      (engine-event e :disconnected)
       (when (engine-attached e)
         (if (engine-session e)
             (socket-pipe-lost (engine-socket e) (engine-pipe e))

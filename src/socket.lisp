@@ -34,7 +34,9 @@
     :maxmsgsize -1 :router-mandatory nil :xpub-verbose nil
     :plain-server nil :plain-username nil :plain-password nil
     :curve-server nil :curve-publickey nil :curve-secretkey nil :curve-serverkey nil
-    :zap-domain ""))
+    :zap-domain ""
+    :immediate nil :conflate nil :ipv6 nil
+    :tcp-keepalive -1 :tcp-keepalive-idle -1 :tcp-keepalive-cnt -1 :tcp-keepalive-intvl -1))
 
 (defclass socket ()
   ((context :initarg :context :reader socket-context)
@@ -49,6 +51,8 @@
    (rcvmore :initform nil :accessor socket-rcvmore)
    (endpoints :initform '() :accessor socket-endpoints)
    (last-endpoint :initform nil :accessor socket-last-endpoint)
+   (monitor :initform nil :accessor socket-monitor-state
+            :documentation "NIL, or (pair-socket . event-list) while SOCKET-MONITOR is active.")
    (in-cursor :initform 0 :accessor socket-in-cursor)
    (out-cursor :initform 0 :accessor socket-out-cursor)))
 
@@ -127,12 +131,20 @@ OPTIONS is a plist of socket options, e.g. :sndhwm 100 :subscribe \"\"."
 
 ;;; Pipe lifecycle
 
-(defun socket-make-pipe (s other-signal)
+(defun socket-conflate-p (s)
+  "ZMQ_CONFLATE applies to the same socket types as in libzmq."
+  (and (opt s :conflate)
+       (member (socket-type s) '(:dealer :push :pull :pub :sub))
+       t))
+
+(defun socket-make-pipe (s other-signal &key immediate)
   "A pipe whose far end is served by something firing/waiting on OTHER-SIGNAL."
-  (make-pipe :in (make-mqueue :hwm (opt s :rcvhwm) :reader-signal (socket-sig s)
-                              :writer-signal other-signal)
-             :out (make-mqueue :hwm (opt s :sndhwm) :reader-signal other-signal
-                               :writer-signal (socket-sig s))))
+  (let ((conflate (socket-conflate-p s)))
+    (make-pipe :in (make-mqueue :hwm (opt s :rcvhwm) :reader-signal (socket-sig s)
+                                :writer-signal other-signal :conflate conflate)
+               :out (make-mqueue :hwm (opt s :sndhwm) :reader-signal other-signal
+                                 :writer-signal (socket-sig s) :conflate conflate)
+               :immediate (and immediate (opt s :immediate) t))))
 
 (defun %remove-pipe (s pipe)
   (setf (socket-pipes s) (delete pipe (socket-pipes s) :test #'eq))
@@ -168,6 +180,9 @@ OPTIONS is a plist of socket options, e.g. :sndhwm 100 :subscribe \"\"."
     (when (pipe-connected pipe)
       (setf (pipe-connected pipe) nil)
       (xpipe-lost s pipe))
+    ;; ZMQ_IMMEDIATE: nothing stays queued for a peer that is not there.
+    (when (pipe-immediate pipe)
+      (mqueue-clear (pipe-out pipe)))
     (notify (socket-sig s))))
 
 (defun socket-terminate-pipe (s pipe)
@@ -272,6 +287,7 @@ LINGER ms (default: the :linger option; -1 waits as long as those peers stay con
       (dolist (p (socket-pipes s))
         (setf (pipe-terminated p) t))
       (setf (socket-pipes s) '()))
+    (with-ignored-errors ("monitor stop") (stop-socket-monitor s))
     (let ((ctx (socket-context s)))
       (sb-thread:with-mutex ((context-mutex ctx))
         (setf (context-sockets ctx) (delete s (context-sockets ctx)))

@@ -31,6 +31,7 @@ def make(kind, **opts):
     s.setsockopt(zmq.LINGER, 2000)
     s.setsockopt(zmq.RCVTIMEO, 8000)
     s.setsockopt(zmq.SNDTIMEO, 8000)
+    s.setsockopt(zmq.IPV6, 1)  # lets WHERE be tcp://[::1]:port; IPv4 still works
     for k, v in opts.items():
         s.setsockopt(getattr(zmq, k), v)
     return s

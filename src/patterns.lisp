@@ -12,27 +12,32 @@
 
 (defun lb-send (s msg)
   "Load-balance: queue MSG on the next writable pipe (round robin).  Returns the pipe or NIL."
-  (let* ((pipes (coerce (socket-pipes s) 'vector))
-         (n (length pipes)))
-    (dotimes (i n nil)
-      (let* ((idx (mod (+ (socket-out-cursor s) i) n))
-             (p (aref pipes idx)))
-        (when (and (pipe-writable-p p) (mqueue-push (pipe-out p) msg))
-          (setf (socket-out-cursor s) (mod (1+ idx) n))
-          (return p))))))
+  (let* ((pipes (socket-pipes s))
+         (n (length pipes))
+         (start (if (< (socket-out-cursor s) n) (socket-out-cursor s) 0)))
+    (loop for i from 0 below n
+          for cell = (nthcdr start pipes) then (or (cdr cell) pipes)
+          for p = (car cell)
+          do (when (and (pipe-writable-p p) (mqueue-push (pipe-out p) msg))
+               (setf (socket-out-cursor s) (mod (+ start i 1) n))
+               (return p)))))
 
 (defun fq-recv (s)
   "Fair-queue: take the next message from the pipes in round robin.  Returns (values msg pipe)."
-  (reap-pipes s)
-  (let* ((pipes (coerce (socket-pipes s) 'vector))
-         (n (length pipes)))
-    (dotimes (i n nil)
-      (let* ((idx (mod (+ (socket-in-cursor s) i) n))
-             (p (aref pipes idx)))
-        (multiple-value-bind (msg found) (mqueue-pop (pipe-in p))
-          (when found
-            (setf (socket-in-cursor s) (mod (1+ idx) n))
-            (return (values msg p))))))))
+  (let* ((pipes (socket-pipes s))
+         (n (length pipes))
+         (start (if (< (socket-in-cursor s) n) (socket-in-cursor s) 0))
+         (dead nil))
+    (multiple-value-prog1
+        (loop for i from 0 below n
+              for cell = (nthcdr start pipes) then (or (cdr cell) pipes)
+              for p = (car cell)
+              do (multiple-value-bind (msg found) (mqueue-pop (pipe-in p))
+                   (cond (found
+                          (setf (socket-in-cursor s) (mod (+ start i 1) n))
+                          (return (values msg p)))
+                         ((pipe-terminated p) (setf dead t)))))
+      (when dead (reap-pipes s)))))
 
 (defun any-readable-p (s)
   (some #'pipe-readable-p (socket-pipes s)))
@@ -50,24 +55,121 @@
 (defun not-supported (s op)
   (zerror 'not-supported "~A sockets do not support ~A" (socket-type s) op))
 
-;;; Subscription sets: alists of (topic-octets . refcount)
+;;; Subscription sets
+;;;
+;;; A byte trie with a reference count on each subscribed topic, so matching a
+;;; message costs at most one step per byte of its first frame however many
+;;; topics are subscribed.  A node keeps its children in an alist until there
+;;; are more than +TRIE-ALIST-MAX+ of them, then in a 256-entry vector.
+
+(defconstant +trie-alist-max+ 8)
+
+(defstruct (subs (:constructor make-subs ()))
+  (count 0 :type fixnum)        ; subscriptions to exactly this prefix
+  (children nil)                ; alist (byte . node) or simple-vector of 256
+  (size 0 :type fixnum))        ; root only: number of distinct topics
+
+(declaim (inline subs-child))
+(defun subs-child (node byte)
+  (let ((children (subs-children node)))
+    (if (listp children)
+        (cdr (assoc byte children))
+        (svref children byte))))
+
+(defun subs-add-child (node byte child)
+  (let ((children (subs-children node)))
+    (cond ((simple-vector-p children)
+           (setf (svref children byte) child))
+          ((< (length children) +trie-alist-max+)
+           (push (cons byte child) (subs-children node)))
+          (t
+           (let ((v (make-array 256 :initial-element nil)))
+             (loop for (b . n) in children do (setf (svref v b) n))
+             (setf (svref v byte) child
+                   (subs-children node) v))))
+    child))
+
+(defun subs-remove-child (node byte)
+  (let ((children (subs-children node)))
+    (if (listp children)
+        (setf (subs-children node) (delete byte children :key #'car))
+        (setf (svref children byte) nil))))
+
+(defun subs-childless-p (node)
+  (let ((children (subs-children node)))
+    (if (listp children) (null children) (every #'null children))))
 
 (defun sub-add (subs topic)
-  "Returns (values new-subs first-p)."
-  (let ((cell (assoc topic subs :test #'octets=)))
-    (if cell
-        (progn (incf (cdr cell)) (values subs nil))
-        (values (append subs (list (cons topic 1))) t))))
+  "Add one reference to TOPIC.  Returns T if TOPIC was not subscribed before."
+  (let ((node subs))
+    (loop for byte across topic
+          do (setf node (or (subs-child node byte)
+                            (subs-add-child node byte (make-subs)))))
+    (when (= 1 (incf (subs-count node)))
+      (incf (subs-size subs))
+      t)))
 
 (defun sub-remove (subs topic)
-  "Returns (values new-subs last-p)."
-  (let ((cell (assoc topic subs :test #'octets=)))
-    (cond ((null cell) (values subs nil))
-          ((> (cdr cell) 1) (decf (cdr cell)) (values subs nil))
-          (t (values (remove cell subs :test #'eq) t)))))
+  "Drop one reference to TOPIC.  Returns T if that was the last one."
+  (let ((path (list subs)))
+    (loop for byte across topic
+          do (let ((child (subs-child (first path) byte)))
+               (unless child (return-from sub-remove nil))
+               (push child path)))
+    (let ((node (first path)))
+      (when (zerop (subs-count node))
+        (return-from sub-remove nil))
+      (when (zerop (decf (subs-count node)))
+        (decf (subs-size subs))
+        ;; Prune the now-useless tail of the path.
+        (loop for i from (1- (length topic)) downto 0
+              for (child parent) on path
+              while (and (zerop (subs-count child)) (subs-childless-p child))
+              do (subs-remove-child parent (aref topic i)))
+        t))))
+
+(defun sub-count (subs topic)
+  "Number of references held on exactly TOPIC."
+  (let ((node subs))
+    (loop for byte across topic
+          do (setf node (subs-child node byte))
+             (unless node (return-from sub-count 0)))
+    (subs-count node)))
 
 (defun sub-match-p (subs frame)
-  (some (lambda (cell) (starts-with-octets frame (car cell))) subs))
+  "True if some subscribed topic is a prefix of FRAME."
+  (let ((node subs))
+    (or (plusp (subs-count node))
+        (loop for byte across frame
+              do (setf node (subs-child node byte))
+                 (cond ((null node) (return nil))
+                       ((plusp (subs-count node)) (return t)))))))
+
+(defun sub-empty-p (subs)
+  (zerop (subs-size subs)))
+
+(defun map-subs (fn subs)
+  "Call FN with (topic refcount) for every subscribed topic."
+  (let ((prefix (make-array 16 :element-type 'octet :adjustable t :fill-pointer 0)))
+    (labels ((walk (node)
+               (when (plusp (subs-count node))
+                 (funcall fn (coerce prefix 'octets) (subs-count node)))
+               (let ((children (subs-children node)))
+                 (if (listp children)
+                     (loop for (byte . child) in children do (descend byte child))
+                     (loop for byte from 0 below 256
+                           for child = (svref children byte)
+                           do (when child (descend byte child))))))
+             (descend (byte child)
+               (vector-push-extend byte prefix)
+               (walk child)
+               (vector-pop prefix)))
+      (walk subs))))
+
+(defun pipe-subs (pipe)
+  "PIPE's subscription set, created on first use."
+  (or (pipe-subscriptions pipe)
+      (setf (pipe-subscriptions pipe) (make-subs))))
 
 (defun subscription-message-p (msg)
   (let ((f (first msg)))
@@ -241,30 +343,26 @@
 
 (defclass xpub-socket (pub-socket)
   ((up-queue :initform '())
-   (topics :initform '())))
+   (topics :initform (make-subs))))
 
 (defgeneric note-subscription (s pipe subscribe-p topic msg))
 
 (defmethod note-subscription ((s pub-socket) pipe subscribe-p topic msg)
   (declare (ignore msg))
-  (setf (pipe-subscriptions pipe)
-        (if subscribe-p
-            (sub-add (pipe-subscriptions pipe) topic)
-            (sub-remove (pipe-subscriptions pipe) topic))))
+  (if subscribe-p
+      (sub-add (pipe-subs pipe) topic)
+      (sub-remove (pipe-subs pipe) topic)))
 
 (defmethod note-subscription ((s xpub-socket) pipe subscribe-p topic msg)
   (with-slots (up-queue topics) s
     (let ((verbose (opt s :xpub-verbose)))
       (if subscribe-p
-          (multiple-value-bind (new first-p) (sub-add topics topic)
-            (setf topics new)
+          (let ((first-p (sub-add topics topic)))
             (when (or first-p verbose)
               (setf up-queue (append up-queue (list msg)))))
-          (when (assoc topic (pipe-subscriptions pipe) :test #'octets=)
-            (multiple-value-bind (new last-p) (sub-remove topics topic)
-              (setf topics new)
-              (when last-p
-                (setf up-queue (append up-queue (list msg))))))))
+          (when (plusp (sub-count (pipe-subs pipe) topic))
+            (when (sub-remove topics topic)
+              (setf up-queue (append up-queue (list msg)))))))
     (call-next-method)))
 
 (defun process-subscriptions (s)
@@ -282,15 +380,14 @@
   (reap-pipes s))
 
 (defun drop-pipe-subscriptions (s pipe)
-  (when (typep s 'xpub-socket)
+  (when (and (typep s 'xpub-socket) (pipe-subscriptions pipe))
     (with-slots (up-queue topics) s
-      (loop for (topic . count) in (pipe-subscriptions pipe)
-            do (dotimes (i count)
-                 (multiple-value-bind (new last-p) (sub-remove topics topic)
-                   (setf topics new)
-                   (when last-p
-                     (setf up-queue (append up-queue (list (subscription-message nil topic))))))))))
-  (setf (pipe-subscriptions pipe) '()))
+      (map-subs (lambda (topic count)
+                  (dotimes (i count)
+                    (when (sub-remove topics topic)
+                      (setf up-queue (append up-queue (list (subscription-message nil topic)))))))
+                (pipe-subscriptions pipe))))
+  (setf (pipe-subscriptions pipe) nil))
 
 (defmethod xpipe-lost ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
 (defmethod xdetach ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
@@ -300,6 +397,7 @@
   (let ((topic-frame (first msg)))
     (dolist (p (socket-pipes s))
       (when (and (pipe-connected p) (not (pipe-terminated p))
+                 (pipe-subscriptions p)
                  (sub-match-p (pipe-subscriptions p) topic-frame))
         (mqueue-push (pipe-out p) msg))))
   t)
@@ -320,13 +418,15 @@
 ;;; SUB / XSUB
 
 (defclass sub-socket (socket)
-  ((subscriptions :initform '())))
+  ((subscriptions :initform (make-subs))))
 
 (defclass xsub-socket (sub-socket) ())
 
 (defun send-all-subscriptions (s pipe)
-  (loop for (topic . count) in (slot-value s 'subscriptions)
-        do (mqueue-push (pipe-out pipe) (subscription-message t topic) :force t)))
+  (map-subs (lambda (topic count)
+              (declare (ignore count))
+              (mqueue-push (pipe-out pipe) (subscription-message t topic) :force t))
+            (slot-value s 'subscriptions)))
 
 (defmethod xattach ((s sub-socket) pipe)
   (send-all-subscriptions s pipe)
@@ -337,11 +437,8 @@
 
 (defun %subscribe (s subscribe-p topic)
   (with-slots (subscriptions) s
-    (multiple-value-bind (new edge-p)
-        (if subscribe-p (sub-add subscriptions topic) (sub-remove subscriptions topic))
-      (setf subscriptions new)
-      (when edge-p
-        (dist-send s (subscription-message subscribe-p topic) :only-connected nil :force t)))))
+    (when (if subscribe-p (sub-add subscriptions topic) (sub-remove subscriptions topic))
+      (dist-send s (subscription-message subscribe-p topic) :only-connected nil :force t))))
 
 (defun subscribe (s topic)
   "Subscribe a SUB/XSUB socket to messages whose first frame starts with TOPIC (\"\" = all)."
@@ -383,10 +480,9 @@
 (defmethod xsend ((s xsub-socket) msg)
   (if (subscription-message-p msg)
       (let ((f (first msg)))
-        (setf (slot-value s 'subscriptions)
-              (if (= (aref f 0) 1)
-                  (sub-add (slot-value s 'subscriptions) (sub-octets f 1))
-                  (sub-remove (slot-value s 'subscriptions) (sub-octets f 1))))
+        (if (= (aref f 0) 1)
+            (sub-add (slot-value s 'subscriptions) (sub-octets f 1))
+            (sub-remove (slot-value s 'subscriptions) (sub-octets f 1)))
         (dist-send s msg :only-connected nil :force t))
       (dist-send s msg))
   t)

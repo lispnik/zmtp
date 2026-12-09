@@ -66,10 +66,12 @@ Returns (values body more command).")
   (when (command-name-p body "ERROR")
     (multiple-value-bind (name data) (parse-command body)
       (declare (ignore name))
-      (handshake-fail "Peer rejected handshake: ~A"
-                      (if (plusp (length data))
-                          (octets-ascii data :start 1 :end (min (length data) (1+ (aref data 0))))
-                          "")))))
+      (error 'handshake-error
+             :auth t
+             :message (format nil "Peer rejected handshake: ~A"
+                              (if (plusp (length data))
+                                  (octets-ascii data :start 1 :end (min (length data) (1+ (aref data 0))))
+                                  ""))))))
 
 (defun expect-command (body name)
   (check-error-command body)
@@ -92,6 +94,7 @@ Returns (values body more command).")
             (unless (string= code "200")
               (error 'handshake-error
                      :message (format nil "ZAP rejected ~A peer: ~A" mechanism code)
+                     :auth t
                      :reply (error-command code)))
             (setf (mechanism-user-id m) (or user-id "")
                   (mechanism-zap-metadata m) metadata))))))

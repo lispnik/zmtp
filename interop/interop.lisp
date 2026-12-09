@@ -94,6 +94,22 @@
 
 ;;; NULL mechanism, request/reply
 
+(defun ipv6-loopback-p ()
+  (ignore-errors
+   (let ((raw (make-instance 'sb-bsd-sockets:inet6-socket :type :stream :protocol :tcp)))
+     (unwind-protect (progn (sb-bsd-sockets:socket-bind raw (sb-bsd-sockets:make-inet6-address "::1") 0) t)
+       (sb-bsd-sockets:socket-close raw)))))
+
+(test libzmq-req-to-lisp-rep-over-ipv6
+  (if (not (ipv6-loopback-p))
+      (skip "No IPv6 loopback on this machine")
+      (with-ctx ()
+        (let* ((rep (sock :rep))
+               (ep (zmtp:bind rep "tcp://[::1]:*"))
+               (peer (start-peer "req-client" ep 20)))
+          (is-true (lisp-echo rep 20))
+          (is-ok peer)))))
+
 (test lisp-req-to-libzmq-rep
   (with-ctx ()
     (let* ((peer (start-peer "rep-echo" "bind" 20))

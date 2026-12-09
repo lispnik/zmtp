@@ -16,9 +16,13 @@ ocicl install ironclad fiveam
 
 ```lisp
 (asdf:load-system "zmtp")
-(asdf:test-system "zmtp")          ; unit + Lisp<->Lisp integration (~12 s)
+(asdf:test-system "zmtp")          ; unit + Lisp<->Lisp integration (~15 s)
 (asdf:test-system "zmtp/interop")  ; against libzmq; needs python3 + pyzmq (~15 s)
 ```
+
+The interop suite runs whichever `python3` is first on `PATH`, so a virtualenv works:
+`python3 -m venv .venv && .venv/bin/pip install pyzmq`, then start SBCL with
+`PATH=$PWD/.venv/bin:$PATH`.
 
 ## Example
 
@@ -58,7 +62,7 @@ CURVE, with a ZAP hook on the server's context:
 |---|---|
 | `make-context &key zap-handler`, `context-term`, `with-context` | `context-term` wakes blocked calls (`terminated`), closes sockets, joins threads |
 | `make-socket ctx type &rest options`, `close s &key linger`, `with-socket` | types: `:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull` |
-| `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `ipc:///path`, `inproc://name` |
+| `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `tcp://[::1]:port`, `ipc:///path`, `inproc://name` |
 | `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background |
 | `send s data &key more dontwait`, `recv s &key dontwait` → `(values octets more-p)` | data: octet vector, string (UTF-8) or NIL |
 | `send-multipart`, `recv-multipart`, `recv-string` | |
@@ -66,6 +70,7 @@ CURVE, with a ZAP hook on the server's context:
 | `socket-option s key`, `(setf socket-option)` | see below |
 | `poll items &key timeout` | items: `((socket :pollin :pollout) ...)` |
 | `proxy frontend backend &key capture` | runs until context termination |
+| `socket-monitor s endpoint &key events`, `recv-event monitor` → `(values event value endpoint)` | connection events on an `inproc://` endpoint; see below |
 | `curve-keypair`, `curve-public`, `z85-encode`, `z85-decode` | |
 
 Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` (-1),
@@ -73,8 +78,35 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
 `:reconnect-ivl-max`, `:heartbeat-ivl :heartbeat-timeout :heartbeat-ttl`, `:handshake-ivl`
 (30000), `:maxmsgsize`, `:router-mandatory`, `:xpub-verbose`, `:plain-server
 :plain-username :plain-password`, `:curve-server :curve-publickey :curve-secretkey
-:curve-serverkey` (Z85 strings or 32 octets), `:zap-domain`; read-only `:type
-:last-endpoint :rcvmore :events`.
+:curve-serverkey` (Z85 strings or 32 octets), `:zap-domain`, `:immediate`, `:conflate`,
+`:ipv6`, `:tcp-keepalive :tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl`
+(-1 = OS default); read-only `:type :last-endpoint :rcvmore :events`.
+
+- `:immediate` — a connecting socket only queues messages to peers whose connection is
+  complete, and drops what is queued for a peer when its connection is lost. Set it
+  before `connect`.
+- `:conflate` — each pipe keeps only the newest message. As in libzmq it applies to
+  DEALER, PUSH, PULL, PUB and SUB, and is meant for single-frame messages. Set it before
+  `bind`/`connect`.
+- `:ipv6` — `tcp://*:port` binds the IPv6 wildcard (`[::]`), which on most systems also
+  accepts IPv4. Bracketed IPv6 literals work with or without it.
+
+Monitor events:
+
+```lisp
+(zmtp:socket-monitor server "inproc://server-events")       ; before bind/connect
+(zmtp:with-socket (mon ctx :pair)
+  (zmtp:connect mon "inproc://server-events")
+  (zmtp:bind server "tcp://127.0.0.1:5555")
+  (zmtp:recv-event mon))            ; => :LISTENING, 7, "tcp://127.0.0.1:5555"
+```
+
+Events emitted: `:listening :accepted :accept-failed :closed :connected :connect-retried
+:handshake-succeeded :handshake-failed-protocol :handshake-failed-auth
+:handshake-failed-no-detail :disconnected :monitor-stopped`. `:events` takes a list to
+filter them. The messages use libzmq's `zmq_socket_monitor` layout (a 6-byte event/value
+frame, then the endpoint), and events raised while no PAIR socket is connected to the
+monitor endpoint are dropped.
 
 Errors are conditions under `zmtp-error`: `again` (EAGAIN), `fsm-error`, `terminated`,
 `not-supported`, `host-unreachable`, `invalid-argument`, `address-in-use`,
@@ -97,7 +129,11 @@ z85        RFC 32
 - Each socket has a single mutex and condition variable (a *signaler*). Pipes are pairs of
   bounded queues that carry whole multipart messages, so delivery is atomic. To prevent
   lock-order deadlocks, any notification that would cross to another socket is deferred
-  until the current lock is released.
+  until the current lock is released. A queue wakes its reader only when it goes from
+  empty to non-empty, so a sender that is ahead of its receiver pays no wakeup per message.
+- Subscriptions are held in a reference-counted byte trie, so matching a message costs at
+  most one step per byte of its first frame, however many topics are subscribed. A PUB
+  socket keeps one trie per peer and checks each peer in turn.
 - Each connection runs a reader thread and a writer thread. The writer doubles as the
   handshake watchdog. On the connect side, a socket keeps its pipe for an endpoint across
   reconnects, so messages sent before the peer exists are queued. Subscriptions are
@@ -125,31 +161,40 @@ z85        RFC 32
   timeouts, reconnect, connect-before-bind, linger flush, poll, proxy, PLAIN/CURVE/ZAP over
   TCP, heartbeats, handshake timeout against a silent peer, maxmsgsize, unbind/rebind, and
   context termination waking blocked calls.
+- **Features**: the subscription trie (including 5,000 topics and PUB/SUB with 3,000
+  subscriptions), IPv6 loopback and wildcard binds, monitor events for the server and
+  client lifecycle, retries and authentication failures, `:immediate`, `:conflate`, and
+  keepalive options reaching the kernel. The IPv6 tests are skipped on machines without
+  an IPv6 loopback.
 - **Interop with libzmq 4.3.5**:
   - REQ/REP, DEALER/ROUTER, PUB/SUB, XPUB and PUSH/PULL in both directions
+  - a libzmq REQ connecting to a Lisp REP over IPv6
   - frames up to 70 KB
   - PLAIN and CURVE, client and server, accepted and rejected through ZAP
   - libzmq's heartbeats answered, and our heartbeats answered by libzmq
 
-Rough throughput on one machine, PUSH→PULL over TCP: about 600k msg/s for 16-byte
-messages, about 1 GB/s for 4 KB messages, about 180k msg/s for 16-byte messages under
-CURVE, and about 145 MB/s for 4 KB messages under CURVE.
+Rough throughput on one machine, PUSH→PULL with 16-byte messages
+(`bench/throughput.lisp`; the figures vary a good deal between runs): 3 to 4 million
+msg/s over inproc and 1 to 1.5 million msg/s over TCP loopback.
 
 ## Limitations
 
 - SBCL only: it uses `sb-bsd-sockets`, `sb-thread` and `sb-sys`.
-- IPv4 only for TCP, and connects use blocking DNS lookup and `connect()`.
+- Host names resolve to IPv4 only; IPv6 needs a literal address, and scoped addresses
+  (`fe80::1%en0`) are not supported. Connects use blocking DNS lookup and `connect()`.
 - Peers must speak ZMTP 3.x. ZMTP 1.0/2.0 (libzmq < 3.2) is not supported.
 - ZAP is an in-process Lisp hook (`:zap-handler`). The `inproc://zeromq.zap.01` REQ/REP
   protocol is not implemented.
-- Not yet implemented: socket monitor events, draft socket types (CLIENT/SERVER,
-  RADIO/DISH, …), `ZMQ_IMMEDIATE`, `ZMQ_CONFLATE`, TCP keepalive options.
+- Not implemented: draft socket types (CLIENT/SERVER, RADIO/DISH, …).
+- Monitor events are not interop-tested against libzmq's own monitor, and
+  `:connect-delayed`, `:bind-failed` and `:close-failed` are never emitted (a failed
+  bind signals a condition instead).
+- Keepalive idle/count/interval are set on Linux, macOS and FreeBSD only; elsewhere
+  only `:tcp-keepalive` itself takes effect.
 - X25519 is Ironclad's implementation, which uses bignum arithmetic and makes no
   constant-time guarantee.
-- Subscriptions are matched by a linear prefix scan, which is fine for tens of topics but
-  not for thousands.
-- inproc sends and receives on one mutex per socket, so it is currently slower than TCP
-  loopback.
+- A PUB socket matches each message against every connected peer in turn, so publishing
+  cost grows with the number of subscribers (though no longer with the number of topics).
 
 ## License
 
