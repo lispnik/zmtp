@@ -61,37 +61,91 @@
             "scalar ~A, u ~A" k u)))))
 
 (defun disassembly (fn)
-  (with-output-to-string (s) (disassemble fn :stream s)))
+  ;; Standard printer settings, so that mnemonics and names come out upper case
+  ;; whatever the user's *PRINT-CASE*.
+  (with-standard-io-syntax
+    (let ((*print-readably* nil))
+      (with-output-to-string (s) (disassemble fn :stream s)))))
 
 (defparameter *x25519-functions* '(zmtp::%x25519 zmtp::fe-invert zmtp::fe-pack zmtp::fe-unpack))
 
 (test x25519-uses-only-machine-arithmetic
   ;; Generic arithmetic switches to bignums for large values, so its running time
-  ;; depends on the data.  None of it may appear in the compiled field code.
+  ;; depends on the data.  It may not appear in the compiled field code, neither as
+  ;; a call nor inline: since the callers supply all scratch space, these functions
+  ;; allocate nothing at all, so any allocation would be a bignum.
   (dolist (fn *x25519-functions*)
     (let ((text (string-upcase (disassembly fn))))
       (is (not (search "GENERIC" text)) "~A calls generic arithmetic" fn)
-      (is (not (search "BIGNUM" text)) "~A uses bignums" fn))))
+      (is (not (search "BIGNUM" text)) "~A uses bignums" fn)
+      (is (not (search "TLAB" text)) "~A allocates" fn)
+      (is (not (search "ALLOC" text)) "~A allocates" fn)
+      ;; The 64x64-bit high multiply must be inline: its name may not appear at
+      ;; all, however the disassembler would print a call to it.
+      (is (not (search "MULTIPLY-HIGH" text)) "~A calls %MULTIPLY-HIGH" fn)
+      ;; The only calls are between these functions, whether made through an
+      ;; fdefn or directly to the function object.
+      (dolist (marker '("FDEFN " "#<FUNCTION "))
+        (loop for start = (search marker text) then (search marker text :start2 (1+ start))
+              while start
+              do (let* ((name-start (+ start (length marker)))
+                        (name (string-trim " " (subseq text name-start
+                                                       (position-if (lambda (c) (member c '(#\> #\Space #\Newline)))
+                                                                    text :start name-start)))))
+                   (is (member name '("FE-INVERT" "FE-PACK" "FE-UNPACK"
+                                     "ZMTP::FE-INVERT" "ZMTP::FE-PACK" "ZMTP::FE-UNPACK")
+                               :test #'string=)
+                       "~A calls ~A" fn name)))))))
+
+#+arm64
+(defun arm64-instructions (fn)
+  "The instructions of FN's disassembly as (mnemonic operands) lists, labels dropped."
+  (with-input-from-string (in (disassembly fn))
+    (loop for line = (read-line in nil)
+          while line
+          for code = (let ((colon (search ":" line)))
+                       (and colon (> (length line) (+ colon 20))
+                            (char= (char line 0) #\;)
+                            (string-trim " " (subseq line (+ colon 18)))))
+          for end = (and code (or (search ";" code) (length code)))
+          for text = (and code (string-trim " " (subseq code 0 end)))
+          when (and text (plusp (length text)))
+            collect (let ((space (position #\Space text)))
+                      (list (subseq text 0 (or space (length text)))
+                            (if space (string-trim " " (subseq text space)) ""))))))
 
 #+arm64
 (test x25519-branches-only-on-loop-counters
-  ;; Every compare in the compiled code tests a register against a loop bound.
-  ;; Fixnums are tagged, so the bounds 16, 15, 2 and 4 show as #32, #30, #4 and
-  ;; #8, and CMN #2 tests for -1 (a DOWNTO 0 loop ending).  CMP NULL, #0 is the
-  ;; function return.  A compare on key or point data would show up here as a
-  ;; compare between two registers or against some other constant.
+  ;; Every conditional branch must come straight after a compare of a register
+  ;; with a loop bound.  Fixnums are tagged, so the bounds 2 and 4 show as #4 and
+  ;; #8, and CMN #2 tests for -1 (a DOWNTO 0 loop ending); CMP #0 tests for NIL
+  ;; in the function epilogue.  Branches on flags from arithmetic (as an overflow
+  ;; check would produce) or on any other compare fail.
   (dolist (fn *x25519-functions*)
-    (with-input-from-string (in (disassembly fn))
-      (loop for line = (read-line in nil)
-            while line
-            do (let ((cmp (or (search " CMP " line) (search " CMN " line) (search " TST " line))))
-                 (when cmp
-                   (let* ((end (or (search ";" line :start2 (+ cmp 5)) (length line)))
-                          (operands (string-trim " " (subseq line (+ cmp 5) end)))
-                          (imm (search "#" operands)))
-                     (is (and imm (member (subseq operands imm) '("#32" "#30" "#8" "#4" "#2" "#0")
-                                          :test #'string=))
-                         "~A: unexpected compare ~S" fn operands))))))))
+    (let ((instructions (arm64-instructions fn))
+          (branches 0))
+      ;; Guard against the parser silently finding nothing (e.g. if SBCL changes
+      ;; its disassembly layout), which would make the checks below vacuous.
+      (is (> (length instructions) 50) "~A: parsed only ~D instructions" fn (length instructions))
+      (loop for (previous current) on (cons '("" "") instructions)
+            while current
+            do (destructuring-bind (op operands) current
+                 (when (or (and (> (length op) 2) (string= "B." op :end2 2))
+                           (member op '("BEQ" "BNE" "BHS" "BLO" "BMI" "BPL" "BVS" "BVC" "BHI"
+                                        "BLS" "BGE" "BLT" "BGT" "BLE" "CBZ" "CBNZ" "TBZ" "TBNZ")
+                                   :test #'string=))
+                   (incf branches)
+                   (destructuring-bind (prev-op prev-operands) previous
+                     (let ((imm (search "#" prev-operands)))
+                       (is (and (member prev-op '("CMP" "CMN") :test #'string=)
+                                imm
+                                (member (subseq prev-operands imm) '("#8" "#4" "#2" "#0")
+                                        :test #'string=))
+                           "~A: ~A ~A follows ~A ~A" fn op operands prev-op prev-operands))))))
+      ;; The ladder and the inversion are loops, so the parser must have seen
+      ;; their conditional branches.
+      (when (member fn '(zmtp::%x25519 zmtp::fe-invert))
+        (is (plusp branches) "~A: found no conditional branches" fn)))))
 
 (test x25519-rejects-low-order-point
   (signals zmtp:protocol-error (zmtp::x25519 *alice-sk* (make-array 32 :element-type '(unsigned-byte 8)))))

@@ -142,14 +142,22 @@ z85        RFC 32
   most one step per byte of its first frame, however many topics are subscribed. A PUB
   socket also keeps one shared trie whose nodes list the peers subscribed to each prefix,
   so it finds every matching peer in a single walk, whatever the number of peers.
-- X25519 is a port of TweetNaCl's: 16 limbs of 16 bits, a Montgomery ladder of a fixed
-  255 steps, and swaps done with a mask. All limbs carry type declarations that let SBCL
-  compile the arithmetic to machine-word instructions, so no bignum arithmetic (whose time
-  depends on operand size) is involved. The tests check the compiled code for this: it
-  calls no generic or bignum arithmetic, and (on arm64) every conditional branch compares
-  a loop counter with a constant. A timing comparison between very different scalars was
-  tried and dropped, since it could not tell this implementation from Ironclad's bignum
-  one. It is about 0.8 ms per operation, against Ironclad's 0.6 ms.
+- X25519 uses 5 limbs of 51 bits, a Montgomery ladder of a fixed 255 steps, and swaps
+  done with a mask. Limb products are 128 bits: the low word is a modular multiply and
+  the high word comes from `sb-kernel:%multiply-high`, which SBCL compiles inline to one
+  instruction (`UMULH` on arm64, `MUL` on x86-64). Everything else is 64-bit modular
+  arithmetic, with carries computed by bit operations rather than comparisons, so no
+  bignum arithmetic (whose time depends on operand size) is involved. The tests check the
+  compiled code for this:
+  - it calls only its own helpers (so the high multiply is inline);
+  - it allocates nothing, since its callers supply all scratch space, so no bignum can be
+    made even inline;
+  - on arm64, every conditional branch follows a compare of a loop counter with a
+    constant.
+
+  A timing comparison between very different scalars was tried and dropped, since it
+  could not tell this implementation from Ironclad's bignum one. X25519 takes about 80 µs
+  per operation, against Ironclad's 590 µs.
 - TCP connects run in non-blocking mode, so a pending connect gives up after
   `:connect-timeout` and ends promptly when the socket closes. Closing a bound socket
   interrupts its listener thread instead of waiting for it to poll.
@@ -207,7 +215,7 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
 |---|---|
 | PUSH→PULL, 16-byte messages | 3 to 4 million msg/s over inproc, 1.5 to 2 million over TCP loopback |
 | PUSH→PULL over TCP, CURVE | about 310k msg/s for 16-byte messages, about 110 MB/s for 4 KB messages |
-| Connect to first message over TCP | about 0.3 ms without security, about 10 ms with CURVE (12 X25519 operations) |
+| Connect to first message over TCP | about 0.3 ms without security, about 1.3 ms with CURVE (12 X25519 operations) |
 | PUB to subscribers on distinct topics | about 540k msg/s with 500 subscribers, 140k with 2,000 |
 
 ## Limitations
@@ -225,8 +233,9 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
 - `:connect-delayed`, `:bind-failed` and `:close-failed` monitor events are never emitted
   (a failed bind signals a condition instead).
 - Constant-time X25519 is shown, not guaranteed: Common Lisp gives no such guarantee, and
-  the checks above are of SBCL's compiled code on the machines tested. The disassembly
-  branch check runs on arm64 only; the generic-arithmetic check runs everywhere.
+  the checks above are of SBCL's compiled code on the machines tested. The branch check
+  runs on arm64 only; the call and allocation checks run everywhere. It relies on
+  `sb-kernel:%multiply-high`, an SBCL internal.
 - On each send, a PUB socket still glances at every peer's inbound queue for new
   subscriptions (one unlocked length check per peer), so publishing cost still grows
   slightly with the number of peers.
