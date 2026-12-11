@@ -52,3 +52,11 @@
   :perform (test-op (o c)
              (unless (uiop:symbol-call :fiveam :run! :zmtp-interop)
                (error "zmtp interop tests failed"))))
+
+(asdf:defsystem "zmtp/fuzz"
+  :description "Randomized differential tests of X25519 against bignum references and Ironclad."
+  :depends-on ("zmtp/tests")
+  :components ((:module "tests" :components ((:file "fuzz"))))
+  :perform (test-op (o c)
+             (unless (zerop (uiop:symbol-call :zmtp-fuzz :run-fuzz))
+               (error "zmtp fuzz tests failed"))))
