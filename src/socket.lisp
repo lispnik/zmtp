@@ -92,6 +92,10 @@ OPTIONS is a plist of socket options, e.g. :sndhwm 100 :subscribe \"\"."
 ;;; Pattern protocol (implemented in patterns.lisp)
 
 (defgeneric xattach (s pipe) (:method (s pipe) (declare (ignore s pipe)) t))
+(defgeneric xaccepts-peer-p (s pipe)
+  (:documentation "Whether S would take a new peer now, checked before the handshake.
+PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.")
+  (:method (s pipe) (declare (ignore s pipe)) t))
 (defgeneric xpipe-ready (s pipe) (:method (s pipe) (declare (ignore s pipe)) t))
 (defgeneric xpipe-lost (s pipe) (:method (s pipe) (declare (ignore s pipe)) nil))
 (defgeneric xhiccup (s pipe) (:method (s pipe) (declare (ignore s pipe)) nil))

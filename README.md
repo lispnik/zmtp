@@ -176,8 +176,12 @@ z85        RFC 32
   - CURVE MESSAGEs travel as plain data frames, with the MORE/COMMAND flags inside the box.
   - HELLO uses 72 bytes of padding.
   - Routing ids that ROUTER generates are 5 bytes.
-  - Inbound SUBSCRIBE/CANCEL commands are accepted, and subscriptions are sent as 0x01/0x00
-    messages, which libzmq accepts from both 3.0 and 3.1 peers.
+  - Inbound SUBSCRIBE/CANCEL commands are accepted by PUB and XPUB (other sockets ignore
+    them), and subscriptions are sent as 0x01/0x00 messages, which libzmq accepts from
+    both 3.0 and 3.1 peers.
+- A PAIR socket that already has its peer refuses a newcomer before the handshake, not
+  after it, so the newcomer keeps what it has queued and retries until the first peer
+  goes. Over inproc, which does not reconnect, `connect` signals `not-supported` instead.
 - `sb-sys:make-fd-stream` creates two fd-streams per connection: input on the fd and
   output on a `dup()` of it. This way two threads never share a Lisp stream.
 

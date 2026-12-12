@@ -343,9 +343,35 @@
       (connect (sock :pair) ep)
       (settle)
       (let ((c (sock :pair)))
-        (connect c ep)
+        (signals zmtp:not-supported (connect c ep))
         (settle)
         (is (= 1 (count-if-not #'zmtp::pipe-terminated (zmtp::socket-pipes a))))))))
+
+(test pair-second-peer-waits-its-turn
+  ;; A second PAIR peer is refused before its handshake, so what it sends stays
+  ;; queued and arrives once the first peer has gone.
+  (dolist (transport '(:tcp :ipc))
+    (with-ctx ()
+      (let* ((server (sock :pair)) (ep (bind-fresh server transport))
+             (a (sock :pair)) (b (sock :pair :reconnect-ivl 20)))
+        (connect a ep)
+        (send a "from-a")
+        (is (string= "from-a" (recv-string server)))
+        (connect b ep)
+        (send b "from-b")
+        (settle)
+        (signals zmtp:again (recv server :dontwait t))
+        (close a)
+        (is (equal "from-b" (handler-case (recv-string server) (zmtp:again () transport)))))))
+  ;; Inproc does not reconnect, so the refusal is reported by CONNECT instead.
+  (with-ctx ()
+    (let* ((server (sock :pair)) (ep (bind-fresh server :inproc)) (a (sock :pair)) (b (sock :pair)))
+      (connect a ep)
+      (signals zmtp:not-supported (connect b ep))
+      (close a)
+      (is (wait-until (lambda () (ignore-errors (connect b ep) t))))
+      (send b "from-b")
+      (is (string= "from-b" (recv-string server))))))
 
 (test incompatible-socket-types-do-not-connect
   (with-ctx ()
@@ -548,3 +574,30 @@
         (is (= n (loop for i below n
                        count (string= (format nil "~D" i) (recv-string pull)))))
         (sb-thread:join-thread sender)))))
+
+(defun raw-null-peer (endpoint socket-type)
+  "A raw TCP connection to ENDPOINT that has completed a NULL handshake as SOCKET-TYPE."
+  (let* ((port (parse-integer endpoint :start (1+ (position #\: endpoint :from-end t))))
+         (raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (sb-bsd-sockets:socket-connect raw #(127 0 0 1) port)
+    (let ((st (sb-bsd-sockets:socket-make-stream raw :input t :output t :element-type '(unsigned-byte 8))))
+      (write-sequence (zmtp::make-greeting "NULL" nil) st)
+      (dolist (c (zmtp::mechanism-start (make-instance 'zmtp::null-mechanism :socket-type socket-type)))
+        (zmtp::write-frame st c :command t))
+      (finish-output st)
+      (values st raw))))
+
+(test subscribe-commands-ignored-by-non-publishers
+  ;; SUBSCRIBE/CANCEL are for publishers; a PULL must not hand them up as data.
+  (with-ctx ()
+    (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp)))
+      (multiple-value-bind (st raw) (raw-null-peer ep :push)
+        (unwind-protect
+             (progn
+               (zmtp::write-frame st (zmtp::make-command "SUBSCRIBE" (str "abc")) :command t)
+               (zmtp::write-frame st (zmtp::make-command "CANCEL" (str "abc")) :command t)
+               (zmtp::write-frame st (str "data"))
+               (finish-output st)
+               (is (string= "data" (recv-string pull)) "only the data frame arrives")
+               (signals zmtp:again (progn (settle) (recv pull :dontwait t))))
+          (sb-bsd-sockets:socket-close raw))))))

@@ -601,6 +601,12 @@ host name each of its addresses is tried in turn."
          (link (make-instance 'inproc-link :name name :connecter s :cpipe cpipe))
          binder)
     (setf (pipe-owner cpipe) link)
+    ;; Inproc does not reconnect, so a binder that would refuse us (a PAIR that
+    ;; already has its peer) is reported now rather than leaving a dead pipe that
+    ;; silently swallows what we send.
+    (let ((b (sb-thread:with-mutex ((context-mutex ctx)) (gethash name (context-inproc-binds ctx)))))
+      (when (and b (not (with-socket-lock (b) (xaccepts-peer-p b nil))))
+        (zerror 'not-supported "~A at ~A takes no further peer" (socket-type b) endpoint)))
     (unless (socket-attach-pipe s cpipe)
       (zerror 'not-supported "~A socket cannot accept another peer" (socket-type s)))
     (register-endpoint s (make-instance 'inproc-end :link link :side :connecter))

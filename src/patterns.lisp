@@ -294,8 +294,15 @@ depth of the trie (the length of a topic) does not matter."
 
 (defclass pair-socket (socket) ())
 
-(defmethod xattach ((s pair-socket) pipe)
+(defun pair-free-p (s pipe)
   (notany (lambda (p) (and (not (eq p pipe)) (not (pipe-terminated p)))) (socket-pipes s)))
+
+(defmethod xattach ((s pair-socket) pipe) (pair-free-p s pipe))
+
+;; Refusing a second peer before its handshake, rather than after, means the peer
+;; never thinks it is connected: what it has queued stays queued, and it keeps
+;; retrying until this socket's current peer goes.
+(defmethod xaccepts-peer-p ((s pair-socket) pipe) (pair-free-p s pipe))
 
 (defmethod xsend ((s pair-socket) msg)
   (let ((p (find-if-not #'pipe-terminated (socket-pipes s))))
@@ -456,8 +463,17 @@ depth of the trie (the length of a topic) does not matter."
    (send-mark :initform 0 :type fixnum)))
 
 (defclass xpub-socket (pub-socket)
-  ((up-queue :initform '())
+  ((up-queue :initform '())             ; messages for XRECV, oldest first
+   (up-tail :initform nil)              ; last cons of UP-QUEUE, for appending in O(1)
    (topics :initform (make-subs))))
+
+(defun up-enqueue (s msg)
+  (with-slots (up-queue up-tail) s
+    (let ((cell (list msg)))
+      (if up-queue
+          (setf (cdr up-tail) cell)
+          (setf up-queue cell))
+      (setf up-tail cell))))
 
 (defgeneric note-subscription (s pipe subscribe-p topic msg))
 
@@ -484,9 +500,9 @@ Returns T if the pipe's set changed."
     (with-slots (up-queue topics) s
       (if subscribe-p
           (when (or (and changed (sub-add topics topic)) (opt s :xpub-verbose))
-            (setf up-queue (append up-queue (list msg))))
+            (up-enqueue s msg))
           (when (and changed (sub-remove topics topic))
-            (setf up-queue (append up-queue (list msg))))))
+            (up-enqueue s msg))))
     changed))
 
 (defun process-subscriptions (s)
@@ -503,8 +519,7 @@ Returns T if the pipe's set changed."
             (let ((f (first msg)))
               (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) msg))
             (when (typep s 'xpub-socket)
-              (setf (slot-value s 'up-queue)
-                    (append (slot-value s 'up-queue) (list msg)))))))))
+              (up-enqueue s msg)))))))
   (reap-pipes s))
 
 (defun drop-pipe-subscriptions (s pipe)
@@ -518,7 +533,7 @@ Returns T if the pipe's set changed."
       (map-subs (lambda (topic count)
                   (dotimes (i count)
                     (when (sub-remove topics topic)
-                      (setf up-queue (append up-queue (list (subscription-message nil topic)))))))
+                      (up-enqueue s (subscription-message nil topic)))))
                 (pipe-subscriptions pipe))))
   (setf (pipe-subscriptions pipe) nil))
 
