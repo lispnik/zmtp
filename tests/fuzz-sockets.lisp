@@ -136,7 +136,8 @@
 
 (defun trie-dead-nodes (node &optional (root t))
   "Non-root nodes with no count, no pipes and no children (should have been pruned),
-plus alists with duplicate keys."
+or with one child (should have been merged), empty labels, children filed under the
+wrong byte, and alists with duplicate keys."
   (let* ((ch (zmtp::subs-children node))
          (kids (if (listp ch) (mapcar #'cdr ch) (remove nil (coerce ch 'list))))
          (bad 0))
@@ -144,6 +145,17 @@ plus alists with duplicate keys."
       (incf bad))
     (when (and (not root) (zerop (zmtp::subs-count node)) (null (zmtp::subs-pipes node)) (null kids))
       (incf bad))
+    ;; Path compression: a non-root node with nothing of its own and one child
+    ;; should have been merged into it; every non-root label is non-empty; and
+    ;; each child is filed under the first byte of its label.
+    (when (and (not root) (zerop (zmtp::subs-count node)) (null (zmtp::subs-pipes node))
+               (= 1 (length kids)))
+      (incf bad))
+    (when (and (not root) (zerop (length (zmtp::subs-label node))))
+      (incf bad))
+    (if (listp ch)
+        (loop for (b . c) in ch unless (= b (aref (zmtp::subs-label c) 0)) do (incf bad))
+        (loop for c across ch for b from 0 when (and c (/= b (aref (zmtp::subs-label c) 0))) do (incf bad)))
     (+ bad (loop for k in kids sum (trie-dead-nodes k nil)))))
 
 (defun model-topics (model)
@@ -181,7 +193,8 @@ plus alists with duplicate keys."
             "subs-size ~D /= ~D distinct topics; ops ~S" (zmtp::subs-size subs) (length (model-topics model)) (reverse ops))
     (scheck (eq (zmtp::sub-empty-p subs) (null (model-topics model)))
             "sub-empty-p wrong; ops ~S" (reverse ops))
-    (let ((bound (+ 1 (loop for k in (model-topics model) sum (length k))))
+    ;; A radix tree needs at most two nodes per topic (its own and a branch point).
+    (let ((bound (+ 1 (* 2 (length (model-topics model)))))
           (n (trie-nodes subs)))
       (scheck (<= n bound) "trie has ~D nodes, at most ~D expected (pruning leak); ops ~S" n bound (reverse ops)))
     (scheck (zerop (trie-dead-nodes subs)) "trie has ~D dead nodes; ops ~S" (trie-dead-nodes subs) (reverse ops))))
@@ -311,15 +324,18 @@ plus alists with duplicate keys."
                     (let ((msg (list (cat (octs 1) topic))))
                       (zmtp::mqueue-push (zmtp::pipe-in p) msg)
                       (process)
-                      (incf (gethash topic pm 0))
-                      (when (or (= 1 (incf (gethash topic global 0))) verbose)
-                        (push msg expected))))
+                      ;; Each pipe holds a set of topics (as in libzmq): only a
+                      ;; first subscribe counts towards the topic's subscribers.
+                      (let ((new (zerop (gethash topic pm 0))))
+                        (setf (gethash topic pm) 1)
+                        (when (or (and new (= 1 (incf (gethash topic global 0)))) verbose)
+                          (push msg expected)))))
                    ((3 4)
                     (push (list :unsub k (coerce topic 'list)) ops)
                     (zmtp::mqueue-push (zmtp::pipe-in p) (list (cat (octs 0) topic)))
                     (process)
                     (when (plusp (gethash topic pm 0))
-                      (decf (gethash topic pm))
+                      (setf (gethash topic pm) 0)
                       (when (zerop (decf (gethash topic global)))
                         (push (list (cat (octs 0) topic)) expected))))
                    (5

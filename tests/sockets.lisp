@@ -222,6 +222,39 @@
       (send xsub (octs 1 (char-code #\k)))
       (is (wait-until (lambda () (send pub "k1") (ignore-errors (recv xsub :dontwait t))))))))
 
+(test xsub-keeps-references-across-connect
+  ;; XSUB holds two references to "a" taken before it connected; the publisher
+  ;; holds the topic once.  One cancel must not drop it upstream; the second must.
+  (with-ctx ()
+    (let* ((pub (sock :pub)) (ep (bind-fresh pub :inproc)) (xsub (sock :xsub)))
+      (send xsub (octs 1 (char-code #\a)))
+      (send xsub (octs 1 (char-code #\a)))
+      (connect xsub ep)
+      (is (wait-until (lambda () (send pub "a-probe") (ignore-errors (recv xsub :dontwait t)))))
+      (drain xsub)
+      (send xsub (octs 0 (char-code #\a)))
+      (settle)
+      (send pub "a-still")
+      (is (string= "a-still" (recv-string xsub)))
+      (send xsub (octs 0 (char-code #\a)))
+      (is (wait-until (lambda ()
+                        (send pub "a-gone")
+                        (zmtp::with-socket-lock (pub) (zmtp::process-subscriptions pub))
+                        (zmtp::subs-childless-p (zmtp::pub-mtrie pub)))))))
+  ;; The same after connecting: both subscribes go upstream, the publisher holds
+  ;; the topic once, and only the last cancel goes upstream.
+  (with-ctx ()
+    (let* ((pub (sock :pub)) (ep (bind-fresh pub :inproc)) (xsub (sock :xsub)))
+      (connect xsub ep)
+      (send xsub (octs 1 (char-code #\a)))
+      (send xsub (octs 1 (char-code #\a)))
+      (is (wait-until (lambda () (send pub "a-probe") (ignore-errors (recv xsub :dontwait t)))))
+      (drain xsub)
+      (send xsub (octs 0 (char-code #\a)))
+      (settle)
+      (send pub "a-still")
+      (is (string= "a-still" (recv-string xsub))))))
+
 (test proxy-forwards-pubsub
   (with-ctx ()
     (let* ((xsub (sock :xsub)) (xpub (sock :xpub))

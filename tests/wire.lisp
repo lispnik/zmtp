@@ -118,3 +118,23 @@ bytes one READ at a time like a slow socket would."
   (is-false (zmtp::compatible-socket-types-p :req :req))
   (is-false (zmtp::compatible-socket-types-p :push :push))
   (is (eq :xpub (zmtp::socket-type-from-name "XPUB"))))
+
+(test read-frame-allocates-as-data-arrives
+  ;; A header declaring 2^40 octets must not make us allocate 2^40 octets: the
+  ;; body is read in bounded chunks, and the peer's EOF ends it.
+  (let* ((requests '())
+         (data (zmtp::concat-octets (octs 2 0 0 1 0 0 0 0 0)
+                                    (make-array (* 3 1024 1024) :element-type '(unsigned-byte 8))))
+         (inner (zmtp::vector-reader data))
+         (reader (lambda (n) (push n requests) (funcall inner n))))
+    (signals end-of-file (zmtp::read-frame reader))
+    (is (<= (reduce #'max requests) (* 1024 1024)))
+    (is (<= (length requests) 6)))
+  ;; A large frame that does arrive is assembled intact.
+  (let* ((body (let ((v (make-array (+ (* 2 1024 1024) 7) :element-type '(unsigned-byte 8))))
+                 (dotimes (i (length v) v) (setf (aref v i) (mod (* i 31) 251)))))
+         (wire (zmtp::encode-frame body :more t)))
+    (multiple-value-bind (got more command) (zmtp::read-frame (zmtp::vector-reader wire))
+      (is (equalp body got))
+      (is-true more)
+      (is-false command))))

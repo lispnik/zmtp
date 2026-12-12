@@ -91,9 +91,24 @@
       (error 'protocol-error :message (format nil "Frame of ~D octets exceeds maximum ~D" size max-size)))
     (when (> size array-dimension-limit)
       (error 'protocol-error :message "Frame too large"))
-    (values (if (zerop size) (make-octets 0) (funcall reader size))
+    (values (read-frame-body reader size)
             (logtest flags +flag-more+)
             (logtest flags +flag-command+))))
+
+(defconstant +frame-chunk-size+ (* 1024 1024))
+
+(defun read-frame-body (reader size)
+  "Read SIZE octets.  A large frame is read in chunks and only then assembled, so
+memory grows with the data that actually arrives, not with the size a peer
+declares: a header claiming a terabyte costs nothing until the bytes come."
+  (if (<= size +frame-chunk-size+)
+      (if (zerop size) (make-octets 0) (funcall reader size))
+      (let ((chunks (loop for pos from 0 below size by +frame-chunk-size+
+                          collect (funcall reader (min +frame-chunk-size+ (- size pos))))))
+        (let ((body (make-octets size)) (pos 0))
+          (dolist (chunk chunks body)
+            (replace body chunk :start1 pos)
+            (incf pos (length chunk)))))))
 
 ;;; Commands
 

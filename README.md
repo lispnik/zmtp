@@ -138,10 +138,17 @@ z85        RFC 32
   lock-order deadlocks, any notification that would cross to another socket is deferred
   until the current lock is released. A queue wakes its reader only when it goes from
   empty to non-empty, so a sender that is ahead of its receiver pays no wakeup per message.
-- Subscriptions are held in a reference-counted byte trie, so matching a message costs at
-  most one step per byte of its first frame, however many topics are subscribed. A PUB
-  socket also keeps one shared trie whose nodes list the peers subscribed to each prefix,
-  so it finds every matching peer in a single walk, whatever the number of peers.
+- Subscriptions are held in a reference-counted, path-compressed byte trie, so matching a
+  message costs at most one step per byte of its first frame, however many topics are
+  subscribed, and a topic costs one or two nodes plus its own bytes, however long it is.
+  Every walk of the trie is a loop, so no topic is too long to handle. A PUB socket also
+  keeps one shared trie whose nodes list the peers subscribed to each prefix, so it finds
+  every matching peer in a single walk, whatever the number of peers. As in libzmq, a
+  PUB holds each peer's topics as a set, and an XSUB forwards every subscribe but a
+  cancel only when it drops the last reference.
+- A frame larger than 1 MiB is read in 1 MiB chunks and assembled at the end, so memory
+  grows with the data that arrives, not with the size a peer declares in the frame
+  header. (`:maxmsgsize` still bounds what an honest-looking peer can make us hold.)
 - X25519 uses 5 limbs of 51 bits, a Montgomery ladder of a fixed 255 steps, and swaps
   done with a mask. Limb products are 128 bits: the low word is a modular multiply and
   the high word comes from `sb-kernel:%multiply-high`, which SBCL compiles inline to one
@@ -207,6 +214,17 @@ z85        RFC 32
   - libzmq's heartbeats answered, and our heartbeats answered by libzmq
   - monitor events: our event numbers equal libzmq's, and pyzmq's own parser decodes
     the monitor messages we produce into the same events, values and endpoints
+- **Fuzzing** (`zmtp/fuzz`; `(asdf:test-system "zmtp/fuzz")` runs the first two, about
+  30 s):
+  - X25519 field arithmetic against bignums, with limbs at the edges of their bounds, and
+    X25519 against an RFC 7748 bignum reference and Ironclad
+  - frames, greeting, commands, metadata and Z85 with valid, mutated and random input;
+    Poly1305 and XSalsa20 against independent references; NULL, PLAIN and CURVE
+    handshakes with commands tampered with, replayed or injected in transit
+  - `(zmtp-fuzz::run-socket-fuzz)`, about 90 s: the subscription trie and queues against
+    models, random traffic for every pattern over inproc, tcp and ipc, and hostile raw
+    peers (garbage, oversized frame headers, huge subscriptions, slow and abrupt
+    disconnects), with the crash cases run in a child SBCL with a small heap
 
 Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
 `bench/pubsub.lisp`; they vary a good deal between runs):

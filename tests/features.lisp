@@ -66,6 +66,29 @@
     (is (zmtp::sub-empty-p subs))
     (is (zmtp::subs-childless-p subs))))
 
+(test subscription-trie-long-topics
+  ;; Path compression: a long topic costs a node, not a node per byte, and every
+  ;; walk is a loop, so a topic far deeper than the stack is handled.
+  (let* ((subs (zmtp::make-subs))
+         (long (make-array 200000 :element-type '(unsigned-byte 8) :initial-element 65))
+         (longer (zmtp::concat-octets long (octs 1 2 3)))
+         (forked (let ((v (copy-seq long))) (setf (aref v 100000) 66) v)))
+    (zmtp::sub-add subs long)
+    (zmtp::sub-add subs forked)
+    (is (zmtp::sub-match-p subs longer))
+    (is (not (zmtp::sub-match-p subs (subseq long 0 199999))))
+    (is (= 2 (let ((n 0)) (zmtp::map-subs (lambda (topic count) (declare (ignore count))
+                                             (when (member topic (list long forked) :test #'equalp) (incf n)))
+                                           subs)
+                  n)))
+    (labels ((nodes (node) (let ((n 1)) (zmtp::map-subs-children (lambda (c) (incf n (nodes c))) node) n)))
+      (is (= 4 (nodes subs)) "root, the shared 100,000-byte prefix and the two tails")
+      (is (eq t (zmtp::sub-remove subs forked)))
+      (is (= 2 (nodes subs)) "the branch point merges back into the remaining tail"))
+    (is (eq t (zmtp::sub-remove subs long)))
+    (is (zmtp::sub-empty-p subs))
+    (is (zmtp::subs-childless-p subs))))
+
 (test pub-sub-with-thousands-of-topics
   (with-ctx ()
     (let* ((pub (sock :pub)) (sub (sock :sub)))

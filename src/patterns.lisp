@@ -57,10 +57,16 @@
 
 ;;; Subscription sets
 ;;;
-;;; A byte trie with a reference count on each subscribed topic, so matching a
-;;; message costs at most one step per byte of its first frame however many
-;;; topics are subscribed.  A node keeps its children in an alist until there
-;;; are more than +TRIE-ALIST-MAX+ of them, then in a 256-entry vector.
+;;; A path-compressed byte trie (radix tree) with a reference count on each
+;;; subscribed topic.  Each node holds the run of bytes on the edge into it, so a
+;;; topic costs one or two nodes plus its own bytes however long it is, and
+;;; matching a message costs at most one step per byte of its first frame however
+;;; many topics are subscribed.  A node keeps its children, keyed by the first
+;;; byte of their label, in an alist until there are more than +TRIE-ALIST-MAX+
+;;; of them, then in a 256-entry vector.  Removal prunes empty leaves and merges
+;;; a node left with a single child and nothing of its own into that child, so
+;;; the trie stays as small as its topics.  Every walk is a loop, never a
+;;; recursion, so no topic is too long to handle.
 ;;;
 ;;; A PUB socket also keeps one trie for all its peers whose nodes list the
 ;;; pipes subscribed to exactly that prefix (libzmq's mtrie), so a message is
@@ -68,7 +74,8 @@
 
 (defconstant +trie-alist-max+ 8)
 
-(defstruct (subs (:constructor make-subs ()))
+(defstruct (subs (:constructor make-subs (&optional (label (make-octets 0)))))
+  (label (make-octets 0) :type octets) ; bytes on the edge into this node; empty at the root
   (count 0 :type fixnum)        ; subscriptions to exactly this prefix
   (pipes '() :type list)        ; PUB's shared trie: pipes subscribed to exactly this prefix
   (children nil)                ; alist (byte . node) or simple-vector of 256
@@ -94,120 +101,182 @@
                    (subs-children node) v))))
     child))
 
+(defun subs-replace-child (node byte child)
+  (let ((children (subs-children node)))
+    (if (listp children)
+        (setf (cdr (assoc byte children)) child)
+        (setf (svref children byte) child))))
+
 (defun subs-remove-child (node byte)
   (let ((children (subs-children node)))
     (if (listp children)
         (setf (subs-children node) (delete byte children :key #'car))
         (setf (svref children byte) nil))))
 
+(defun map-subs-children (fn node)
+  (let ((children (subs-children node)))
+    (if (listp children)
+        (loop for (nil . child) in children do (funcall fn child))
+        (loop for child across children do (when child (funcall fn child))))))
+
+(defun subs-only-child (node)
+  "NODE's child if it has exactly one, else NIL."
+  (let ((children (subs-children node)))
+    (if (listp children)
+        (and children (null (rest children)) (cdr (first children)))
+        (let ((found nil))
+          (loop for child across children
+                do (when child
+                     (when found (return-from subs-only-child nil))
+                     (setf found child)))
+          found))))
+
 (defun subs-childless-p (node)
   (let ((children (subs-children node)))
     (if (listp children) (null children) (every #'null children))))
 
+(declaim (inline label-matches-p))
+(defun label-matches-p (label v start)
+  "True if LABEL occurs in V at START."
+  (declare (type octets label) (type (simple-array octet (*)) v) (type fixnum start))
+  (and (<= (+ start (length label)) (length v))
+       (loop for i of-type fixnum below (length label)
+             always (= (aref label i) (aref v (+ start i))))))
+
+(defun subs-find (subs topic)
+  "The node for exactly TOPIC and the list of its ancestors, nearest first; or NIL."
+  (let ((node subs) (path '()) (i 0))
+    (loop while (< i (length topic))
+          do (let ((child (subs-child node (aref topic i))))
+               (unless (and child (label-matches-p (subs-label child) topic i))
+                 (return-from subs-find nil))
+               (push node path)
+               (setf i (+ i (length (subs-label child)))
+                     node child)))
+    (values node path)))
+
+(defun subs-ensure (subs topic)
+  "The node for exactly TOPIC, splitting or adding nodes as needed."
+  (let ((node subs) (i 0) (len (length topic)))
+    (loop
+      (when (= i len)
+        (return node))
+      (let ((child (subs-child node (aref topic i))))
+        (when (null child)
+          (return (subs-add-child node (aref topic i) (make-subs (sub-octets topic i)))))
+        (let* ((label (subs-label child))
+               (m (or (loop for k from 0 below (min (length label) (- len i))
+                            unless (= (aref label k) (aref topic (+ i k))) return k)
+                      (min (length label) (- len i)))))
+          (when (< m (length label))
+            ;; TOPIC leaves CHILD's label after M bytes: split the edge there.
+            (let ((mid (make-subs (subseq label 0 m))))
+              (setf (subs-label child) (subseq label m))
+              (subs-add-child mid (aref label m) child)
+              (subs-replace-child node (aref topic i) mid)
+              (setf child mid)))
+          (setf node child
+                i (+ i m)))))))
+
+(defun subs-prune (node path)
+  "After NODE lost a reference or pipe: remove nodes left empty and merge a node
+left with one child and nothing of its own into that child, up towards the root."
+  (loop for parent = (first path)
+        while parent
+        do (cond ((or (plusp (subs-count node)) (subs-pipes node))
+                  (return))
+                 ((subs-childless-p node)
+                  (subs-remove-child parent (aref (subs-label node) 0))
+                  (setf node parent
+                        path (rest path)))
+                 (t
+                  (let ((child (subs-only-child node)))
+                    (when child
+                      (setf (subs-label node) (concat-octets (subs-label node) (subs-label child))
+                            (subs-count node) (subs-count child)
+                            (subs-pipes node) (subs-pipes child)
+                            (subs-children node) (subs-children child))))
+                  (return)))))
+
 (defun sub-add (subs topic)
   "Add one reference to TOPIC.  Returns T if TOPIC was not subscribed before."
-  (let ((node subs))
-    (loop for byte across topic
-          do (setf node (or (subs-child node byte)
-                            (subs-add-child node byte (make-subs)))))
+  (let ((node (subs-ensure subs topic)))
     (when (= 1 (incf (subs-count node)))
       (incf (subs-size subs))
       t)))
 
 (defun sub-remove (subs topic)
   "Drop one reference to TOPIC.  Returns T if that was the last one."
-  (let ((path (list subs)))
-    (loop for byte across topic
-          do (let ((child (subs-child (first path) byte)))
-               (unless child (return-from sub-remove nil))
-               (push child path)))
-    (let ((node (first path)))
-      (when (zerop (subs-count node))
-        (return-from sub-remove nil))
+  (multiple-value-bind (node path) (subs-find subs topic)
+    (when (and node (plusp (subs-count node)))
       (when (zerop (decf (subs-count node)))
         (decf (subs-size subs))
-        ;; Prune the now-useless tail of the path.
-        (loop for i from (1- (length topic)) downto 0
-              for (child parent) on path
-              while (and (zerop (subs-count child)) (null (subs-pipes child))
-                         (subs-childless-p child))
-              do (subs-remove-child parent (aref topic i)))
+        (subs-prune node path)
         t))))
 
 (defun sub-count (subs topic)
   "Number of references held on exactly TOPIC."
-  (let ((node subs))
-    (loop for byte across topic
-          do (setf node (subs-child node byte))
-             (unless node (return-from sub-count 0)))
-    (subs-count node)))
+  (let ((node (subs-find subs topic)))
+    (if node (subs-count node) 0)))
 
 (defun subs-node (subs topic &key create)
   "The node for exactly TOPIC, or NIL (CREATE makes the missing nodes)."
-  (let ((node subs))
-    (loop for byte across topic
-          do (setf node (or (subs-child node byte)
-                            (and create (subs-add-child node byte (make-subs)))))
-             (unless node (return-from subs-node nil)))
-    node))
+  (if create (subs-ensure subs topic) (values (subs-find subs topic))))
 
 (defun mtrie-add (mtrie topic pipe)
-  (push pipe (subs-pipes (subs-node mtrie topic :create t))))
+  (push pipe (subs-pipes (subs-ensure mtrie topic))))
 
 (defun mtrie-remove (mtrie topic pipe)
   "Remove PIPE from TOPIC's node, pruning nodes that no longer lead anywhere."
-  (let ((path (list mtrie)))
-    (loop for byte across topic
-          do (let ((child (subs-child (first path) byte)))
-               (unless child (return-from mtrie-remove nil))
-               (push child path)))
-    (setf (subs-pipes (first path)) (delete pipe (subs-pipes (first path)) :test #'eq))
-    (loop for i from (1- (length topic)) downto 0
-          for (child parent) on path
-          while (and (zerop (subs-count child)) (null (subs-pipes child))
-                     (subs-childless-p child))
-          do (subs-remove-child parent (aref topic i)))
-    t))
+  (multiple-value-bind (node path) (subs-find mtrie topic)
+    (when node
+      (setf (subs-pipes node) (delete pipe (subs-pipes node) :test #'eq))
+      (subs-prune node path)
+      t)))
+
+(defmacro do-prefix-nodes ((node subs frame) &body body)
+  "Run BODY with NODE bound to each node whose prefix is a prefix of FRAME, root first."
+  (let ((f (gensym "FRAME")) (i (gensym "I")) (child (gensym "CHILD")))
+    `(let ((,node ,subs) (,f ,frame) (,i 0))
+       (declare (type (simple-array octet (*)) ,f) (type fixnum ,i))
+       (loop
+         ,@body
+         (when (>= ,i (length ,f)) (return))
+         (let ((,child (subs-child ,node (aref ,f ,i))))
+           (unless (and ,child (label-matches-p (subs-label ,child) ,f ,i)) (return))
+           (setf ,i (+ ,i (length (subs-label ,child)))
+                 ,node ,child))))))
 
 (defun mtrie-map-matches (fn mtrie frame)
   "Call FN on every pipe subscribed to a prefix of FRAME (a pipe subscribed to
 several such prefixes is passed once for each)."
-  (let ((node mtrie))
-    (dolist (p (subs-pipes node)) (funcall fn p))
-    (loop for byte across frame
-          do (setf node (subs-child node byte))
-             (unless node (return))
-             (dolist (p (subs-pipes node)) (funcall fn p)))))
+  (do-prefix-nodes (node mtrie frame)
+    (dolist (p (subs-pipes node)) (funcall fn p))))
 
 (defun sub-match-p (subs frame)
   "True if some subscribed topic is a prefix of FRAME."
-  (let ((node subs))
-    (or (plusp (subs-count node))
-        (loop for byte across frame
-              do (setf node (subs-child node byte))
-                 (cond ((null node) (return nil))
-                       ((plusp (subs-count node)) (return t)))))))
+  (do-prefix-nodes (node subs frame)
+    (when (plusp (subs-count node))
+      (return-from sub-match-p t)))
+  nil)
 
 (defun sub-empty-p (subs)
   (zerop (subs-size subs)))
 
 (defun map-subs (fn subs)
-  "Call FN with (topic refcount) for every subscribed topic."
-  (let ((prefix (make-array 16 :element-type 'octet :adjustable t :fill-pointer 0)))
-    (labels ((walk (node)
+  "Call FN with (topic refcount) for every subscribed topic.  Iterative, so the
+depth of the trie (the length of a topic) does not matter."
+  (let ((prefix (make-array 16 :element-type 'octet :adjustable t :fill-pointer 0))
+        (stack (list (cons subs 0))))   ; (node . length of the prefix above it)
+    (loop while stack
+          do (destructuring-bind (node . depth) (pop stack)
+               (setf (fill-pointer prefix) depth)
+               (loop for b across (subs-label node) do (vector-push-extend b prefix))
                (when (plusp (subs-count node))
                  (funcall fn (coerce prefix 'octets) (subs-count node)))
-               (let ((children (subs-children node)))
-                 (if (listp children)
-                     (loop for (byte . child) in children do (descend byte child))
-                     (loop for byte from 0 below 256
-                           for child = (svref children byte)
-                           do (when child (descend byte child))))))
-             (descend (byte child)
-               (vector-push-extend byte prefix)
-               (walk child)
-               (vector-pop prefix)))
-      (walk subs))))
+               (let ((below (fill-pointer prefix)) (kids '()))
+                 (map-subs-children (lambda (child) (push (cons child below) kids)) node)
+                 (setf stack (nconc (nreverse kids) stack)))))))
 
 (defun pipe-subs (pipe)
   "PIPE's subscription set, created on first use."
@@ -393,25 +462,32 @@ several such prefixes is passed once for each)."
 (defgeneric note-subscription (s pipe subscribe-p topic msg))
 
 (defmethod note-subscription ((s pub-socket) pipe subscribe-p topic msg)
+  "Record a peer's subscribe or cancel.  As in libzmq, each pipe holds a set of
+topics, not a count: a repeated subscribe changes nothing and one cancel removes
+the topic.  (Peers send a cancel only when they drop their last reference.)
+Returns T if the pipe's set changed."
   (declare (ignore msg))
-  ;; The pipe's own trie counts references; the shared trie changes on the edges.
-  (if subscribe-p
-      (when (sub-add (pipe-subs pipe) topic)
-        (mtrie-add (pub-mtrie s) topic pipe))
-      (when (sub-remove (pipe-subs pipe) topic)
-        (mtrie-remove (pub-mtrie s) topic pipe))))
+  (let ((subs (pipe-subs pipe)))
+    (if subscribe-p
+        (when (zerop (sub-count subs topic))
+          (sub-add subs topic)
+          (mtrie-add (pub-mtrie s) topic pipe)
+          t)
+        (when (sub-remove subs topic)
+          (mtrie-remove (pub-mtrie s) topic pipe)
+          t))))
 
 (defmethod note-subscription ((s xpub-socket) pipe subscribe-p topic msg)
-  (with-slots (up-queue topics) s
-    (let ((verbose (opt s :xpub-verbose)))
+  ;; TOPICS counts the pipes subscribed to each topic; the first subscriber and
+  ;; the last cancel go upstream (every subscribe, with :xpub-verbose).
+  (let ((changed (call-next-method)))
+    (with-slots (up-queue topics) s
       (if subscribe-p
-          (let ((first-p (sub-add topics topic)))
-            (when (or first-p verbose)
-              (setf up-queue (append up-queue (list msg)))))
-          (when (plusp (sub-count (pipe-subs pipe) topic))
-            (when (sub-remove topics topic)
-              (setf up-queue (append up-queue (list msg)))))))
-    (call-next-method)))
+          (when (or (and changed (sub-add topics topic)) (opt s :xpub-verbose))
+            (setf up-queue (append up-queue (list msg))))
+          (when (and changed (sub-remove topics topic))
+            (setf up-queue (append up-queue (list msg))))))
+    changed))
 
 (defun process-subscriptions (s)
   "Consume subscribe/cancel messages that peers have sent to a PUB/XPUB socket."
@@ -537,12 +613,16 @@ several such prefixes is passed once for each)."
 (defmethod xhas-out ((s sub-socket)) nil)
 
 (defmethod xsend ((s xsub-socket) msg)
+  ;; As in libzmq: every subscribe goes upstream (an XPUB in verbose mode wants
+  ;; them all), a cancel only when it drops the last reference.  Publishers hold
+  ;; a set of topics per peer, so forwarding every cancel would lose topics this
+  ;; socket still holds.
   (if (subscription-message-p msg)
-      (let ((f (first msg)))
-        (if (= (aref f 0) 1)
-            (sub-add (slot-value s 'subscriptions) (sub-octets f 1))
-            (sub-remove (slot-value s 'subscriptions) (sub-octets f 1)))
-        (dist-send s msg :only-connected nil :force t))
+      (let* ((f (first msg)) (topic (sub-octets f 1)))
+        (when (if (= (aref f 0) 1)
+                  (progn (sub-add (slot-value s 'subscriptions) topic) t)
+                  (sub-remove (slot-value s 'subscriptions) topic))
+          (dist-send s msg :only-connected nil :force t)))
       (dist-send s msg))
   t)
 
