@@ -54,9 +54,14 @@
                (error "zmtp interop tests failed"))))
 
 (asdf:defsystem "zmtp/fuzz"
-  :description "Randomized differential tests of X25519 against bignum references and Ironclad."
+  :description "Fuzzers: X25519 against bignum references and Ironclad, the wire format,
+Z85, NaCl boxes and handshakes (fuzz-protocol), and the subscription trie, queues, live
+sockets and hostile peers (fuzz-sockets, run on demand with ZMTP-FUZZ::RUN-SOCKET-FUZZ)."
   :depends-on ("zmtp/tests")
-  :components ((:module "tests" :components ((:file "fuzz"))))
+  :serial t
+  :components ((:module "tests" :serial t
+                :components ((:file "fuzz") (:file "fuzz-protocol") (:file "fuzz-sockets"))))
   :perform (test-op (o c)
-             (unless (zerop (uiop:symbol-call :zmtp-fuzz :run-fuzz))
+             (unless (and (zerop (uiop:symbol-call :zmtp-fuzz :run-fuzz))
+                          (zerop (uiop:symbol-call :zmtp-fuzz :run-protocol-fuzz)))
                (error "zmtp fuzz tests failed"))))
