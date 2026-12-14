@@ -225,13 +225,18 @@ left with one child and nothing of its own into that child, up towards the root.
   (if create (subs-ensure subs topic) (values (subs-find subs topic))))
 
 (defun mtrie-add (mtrie topic pipe)
-  (push pipe (subs-pipes (subs-ensure mtrie topic))))
+  "Add PIPE to TOPIC's node.  The root's SIZE counts the topics held by any pipe."
+  (let ((node (subs-ensure mtrie topic)))
+    (unless (subs-pipes node) (incf (subs-size mtrie)))
+    (push pipe (subs-pipes node))))
 
 (defun mtrie-remove (mtrie topic pipe)
   "Remove PIPE from TOPIC's node, pruning nodes that no longer lead anywhere."
   (multiple-value-bind (node path) (subs-find mtrie topic)
     (when node
-      (setf (subs-pipes node) (delete pipe (subs-pipes node) :test #'eq))
+      (when (and (subs-pipes node)
+                 (null (setf (subs-pipes node) (delete pipe (subs-pipes node) :test #'eq))))
+        (decf (subs-size mtrie)))
       (subs-prune node path)
       t)))
 
@@ -678,6 +683,12 @@ Returns T if the pipe's set changed."
                 (up-enqueue s msg)))
           changed))))
 
+(defun first-frame-subscription-p (msg)
+  "With :only-first-subscribe: whether MSG's first frame is a subscribe or cancel
+(the rest, if any, being plain data)."
+  (let ((f (first msg)))
+    (and (plusp (length f)) (<= (aref f 0) 1))))
+
 (defun process-subscriptions (s)
   "Consume subscribe/cancel messages that peers have sent to a PUB/XPUB socket."
   (dolist (p (socket-pipes s))
@@ -688,11 +699,18 @@ Returns T if the pipe's set changed."
      (loop
       (multiple-value-bind (msg found) (mqueue-pop (pipe-in p))
         (unless found (return))
-        (if (subscription-message-p msg)
-            (let ((f (first msg)))
-              (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) msg))
-            (when (typep s 'xpub-socket)
-              (up-enqueue s msg)))))))
+        (cond ((subscription-message-p msg)
+               (let ((f (first msg)))
+                 (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) msg)))
+              ;; :only-first-subscribe: a multipart message's first frame may be a
+              ;; subscribe or cancel; the frames after it go up as a plain message.
+              ((and (opt s :only-first-subscribe) (first-frame-subscription-p msg))
+               (let ((f (first msg)))
+                 (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) (list f)))
+               (when (typep s 'xpub-socket)
+                 (up-enqueue s (rest msg))))
+              ((typep s 'xpub-socket)
+               (up-enqueue s msg)))))))
   (reap-pipes s))
 
 (defun drop-pipe-subscriptions (s pipe)
@@ -733,6 +751,16 @@ subscription was last received (nothing if there is none, as in libzmq)."
     (when (and p (not (pipe-terminated p)) (member p (socket-pipes s) :test #'eq))
       (pub-apply-subscription s p subscribe-p topic))))
 
+(defmethod xsetsockopt ((s xpub-socket) key value)
+  ;; As in libzmq, :xpub-manual-last-value sets manual mode too (and clears it).
+  (when (eq key :xpub-manual-last-value)
+    (setf (gethash :xpub-manual (socket-options s)) value)))
+
+(defun xpub-last-value-pipe (s)
+  "Under :xpub-manual-last-value, the pipe the next message goes to (alone), or NIL."
+  (and (typep s 'xpub-socket) (opt s :xpub-manual) (opt s :xpub-manual-last-value)
+       (slot-value s 'manual-pipe)))
+
 (defmethod xpipe-ready ((s xpub-socket) pipe)
   (and (call-next-method)
        (let ((welcome (opt s :xpub-welcome-msg)))
@@ -747,35 +775,45 @@ subscription was last received (nothing if there is none, as in libzmq)."
   (setf (slot-value s 'send-mark)
         (logand (1+ (slot-value s 'send-mark)) most-positive-fixnum)))
 
-(defun map-pub-targets (fn s frame)
+(defun map-pub-targets (fn s frame &optional only)
   "Call FN once on each live, connected pipe that a message whose first frame is
 FRAME goes to: those subscribed to a prefix of it or, with :invert-matching, all
-the others (including peers with no subscriptions, as in libzmq)."
+the others (including peers with no subscriptions, as in libzmq).  ONLY, if
+given, is the one pipe that may count as matching (:xpub-manual-last-value)."
   (let ((mark (next-send-mark s)))
     (flet ((live-p (p) (and (pipe-connected p) (not (pipe-terminated p)))))
       (if (opt s :invert-matching)
           (progn
-            (mtrie-map-matches (lambda (p) (setf (pipe-match-mark p) mark)) (pub-mtrie s) frame)
+            (mtrie-map-matches (lambda (p)
+                                 (when (or (null only) (eq p only))
+                                   (setf (pipe-match-mark p) mark)))
+                               (pub-mtrie s) frame)
             (dolist (p (socket-pipes s))
               (when (and (/= (pipe-match-mark p) mark) (live-p p))
                 (funcall fn p))))
           (mtrie-map-matches (lambda (p)
-                               (when (and (/= (pipe-match-mark p) mark) (live-p p))
+                               (when (and (or (null only) (eq p only))
+                                          (/= (pipe-match-mark p) mark) (live-p p))
                                  (setf (pipe-match-mark p) mark)
                                  (funcall fn p)))
                              (pub-mtrie s) frame)))))
 
 (defmethod xsend ((s pub-socket) msg)
   (process-subscriptions s)
-  ;; :xpub-nodrop: rather than drop for a subscriber at its HWM, send nothing and
-  ;; report back-pressure (NIL: the caller waits, or AGAIN with DONTWAIT).
-  (when (opt s :xpub-nodrop)
-    (let ((blocked nil))
-      (map-pub-targets (lambda (p) (when (mqueue-full-p (pipe-out p)) (setf blocked t)))
-                       s (first msg))
-      (when blocked
-        (return-from xsend nil))))
-  (map-pub-targets (lambda (p) (mqueue-push (pipe-out p) msg)) s (first msg))
+  ;; :xpub-manual-last-value: the first message after a subscription is read goes
+  ;; only to the peer it came from (if that peer matches), as in libzmq.
+  (let ((only (xpub-last-value-pipe s)))
+    ;; :xpub-nodrop: rather than drop for a subscriber at its HWM, send nothing and
+    ;; report back-pressure (NIL: the caller waits, or AGAIN with DONTWAIT).
+    (when (opt s :xpub-nodrop)
+      (let ((blocked nil))
+        (map-pub-targets (lambda (p) (when (mqueue-full-p (pipe-out p)) (setf blocked t)))
+                         s (first msg) only)
+        (when blocked
+          (return-from xsend nil))))
+    (map-pub-targets (lambda (p) (mqueue-push (pipe-out p) msg)) s (first msg) only)
+    (when only
+      (setf (slot-value s 'manual-pipe) nil)))
   t)
 
 (defmethod xrecv ((s pub-socket)) (not-supported s "recv"))
@@ -869,14 +907,29 @@ subscription or, with :invert-matching, it matches none."
   ;; them all), a cancel only when it drops the last reference.  Publishers hold
   ;; a set of topics per peer, so forwarding every cancel would lose topics this
   ;; socket still holds.
-  (if (subscription-message-p msg)
+  ;; With :only-first-subscribe the first frame of a multipart message may be a
+  ;; subscribe or cancel too; the frames after it are forwarded as they are (the
+  ;; whole message when the subscription goes upstream, else just those frames).
+  (if (or (subscription-message-p msg)
+          (and (opt s :only-first-subscribe) (first-frame-subscription-p msg)))
       (let* ((f (first msg)) (topic (sub-octets f 1)))
-        (when (if (= (aref f 0) 1)
-                  (progn (sub-add (slot-value s 'subscriptions) topic) t)
-                  (sub-remove (slot-value s 'subscriptions) topic))
-          (dist-send s msg :only-connected nil :force t)))
+        (cond ((if (= (aref f 0) 1)
+                   (progn (sub-add (slot-value s 'subscriptions) topic) t)
+                   (sub-remove (slot-value s 'subscriptions) topic))
+               (dist-send s msg :only-connected nil :force t))
+              ((rest msg)
+               (dist-send s (rest msg)))))
       (dist-send s msg))
   t)
+
+(defun topics-count (s)
+  "ZMQ_TOPICS_COUNT: distinct topics a SUB/XSUB is subscribed to, or a PUB/XPUB's
+peers are subscribed to."
+  (typecase s
+    (sub-socket (subs-size (slot-value s 'subscriptions)))
+    (pub-socket (process-subscriptions s)
+                (subs-size (pub-mtrie s)))
+    (t (zerror 'invalid-argument "~A sockets have no :topics-count" (socket-type s)))))
 
 (defmethod xhas-out ((s xsub-socket)) t)
 

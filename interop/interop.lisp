@@ -204,6 +204,32 @@
       (is (string= "WELCOME" (zmtp:recv-string sub)))
       (is-ok peer))))
 
+(test libzmq-xpub-manual-last-value-to-lisp-subs
+  (with-ctx ()
+    (let* ((peer (start-peer "mlv-xpub" "bind"))
+           (ep (peer-endpoint peer))
+           (a (sock :sub :subscribe "T"))
+           (b (sock :sub :subscribe "T")))
+      (zmtp:connect a ep)
+      (is (string= "T-1" (zmtp:recv-string a)))
+      (zmtp:connect b ep)
+      (is (string= "T-2" (zmtp:recv-string b)))
+      (is (string= "T-all" (zmtp:recv-string a)) "the first subscriber never saw T-2")
+      (is (string= "T-all" (zmtp:recv-string b)))
+      (is-ok peer))))
+
+(test lisp-xpub-manual-last-value-to-libzmq-subs
+  (with-ctx ()
+    (let* ((xpub (sock :xpub :xpub-manual-last-value t))
+           (ep (zmtp:bind xpub "tcp://127.0.0.1:*"))
+           (peer (start-peer "mlv-subs" ep)))
+      (dolist (n '("T-1" "T-2"))
+        (is (equalp (ostr (format nil "~CT" (code-char 1))) (zmtp:recv xpub)))
+        (zmtp:subscribe xpub "T")
+        (zmtp:send xpub n))
+      (zmtp:send xpub "T-all")
+      (is-ok peer))))
+
 (test lisp-inverted-pub-to-libzmq-inverted-sub
   (with-ctx ()
     (let* ((pub (sock :pub :invert-matching t))

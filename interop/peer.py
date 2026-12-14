@@ -166,6 +166,40 @@ try:
         time.sleep(1)
         out("OK welcome-xpub")
 
+    elif SCENARIO == "mlv-xpub":
+        # libzmq XPUB with ZMQ_XPUB_MANUAL_LAST_VALUE: each subscriber gets its own
+        # "last value" right after its subscription is applied, then a broadcast.
+        s = make(zmq.XPUB, XPUB_MANUAL_LAST_VALUE=1)
+        attach(s)
+        for i in (1, 2):
+            sub = s.recv()
+            out("SUB", sub.hex())
+            if sub != b"\x01T":
+                fail("unexpected subscription %r" % sub)
+            s.setsockopt(zmq.SUBSCRIBE, b"T")
+            s.send(b"T-%d" % i)
+        s.send(b"T-all")
+        time.sleep(1)
+        out("OK mlv-xpub")
+
+    elif SCENARIO == "mlv-subs":
+        # Two libzmq SUBs on a zmtp XPUB with :xpub-manual-last-value.
+        a = make(zmq.SUB)
+        a.setsockopt(zmq.SUBSCRIBE, b"T")
+        a.connect(WHERE)
+        if a.recv() != b"T-1":
+            fail("first subscriber: expected T-1")
+        b = make(zmq.SUB)
+        b.setsockopt(zmq.SUBSCRIBE, b"T")
+        b.connect(WHERE)
+        if b.recv() != b"T-2":
+            fail("second subscriber: expected T-2")
+        for name, x in (("first", a), ("second", b)):
+            m = x.recv()
+            if m != b"T-all":
+                fail("%s subscriber: expected T-all, got %r" % (name, m))
+        out("OK mlv-subs")
+
     elif SCENARIO == "invert-sub":
         s = make(zmq.SUB, INVERT_MATCHING=1)
         s.setsockopt(zmq.SUBSCRIBE, b"A")

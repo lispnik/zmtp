@@ -40,6 +40,7 @@
                              (:file "features")
                              (:file "options-metadata")
                              (:file "options-pubsub")
+                             (:file "options-pubsub2")
                              (:file "options-routing")
                              (:file "options-notify")
                              (:file "options-socks")
