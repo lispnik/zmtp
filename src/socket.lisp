@@ -38,6 +38,7 @@
     :immediate nil :conflate nil :ipv6 nil :connect-timeout 0 :stream-notify t
     :max-connections 1024
     :router-handover nil :req-correlate nil :req-relaxed nil :xpub-nodrop nil
+    :probe-router nil :connect-routing-id nil :zap-enforce-domain nil
     ;; Unlike libzmq (which leaves keepalive to the OS, normally off), TCP keepalive
     ;; is on, so a peer that vanishes without closing (power loss, pulled cable) is
     ;; dropped after about 2 minutes instead of holding its threads and fds forever.
@@ -149,9 +150,14 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
        (zerror 'invalid-argument "Unknown socket option ~S" key))
      (when (member key '(:curve-publickey :curve-secretkey :curve-serverkey))
        (when value (key-octets value key)))
+     (when (eq key :connect-routing-id)
+       ;; "" clears it, like NIL.
+       (setf value (and value (plusp (length (to-octets value))) (to-octets value)))
+       (when (and value (> (length value) 255))
+         (zerror 'invalid-argument ":connect-routing-id is longer than 255 octets")))
      (with-socket-lock (s)
        (setf (gethash key (socket-options s))
-             (if (eq key :routing-id) (and value (to-octets value)) value))
+             (if (member key '(:routing-id :connect-routing-id)) (and value (to-octets value)) value))
        (xsetsockopt s key value))))
   value)
 

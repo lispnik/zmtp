@@ -243,6 +243,51 @@ try:
                 break
         out("OK monitor-decode")
 
+    elif SCENARIO == "router-expect-probe":
+        # A ROUTER that must hear from the peer before anything is sent: the
+        # probe, [routing-id, ""].  Replies [routing-id, "hi"] to it.
+        s = make(zmq.ROUTER)
+        attach(s)
+        msg = s.recv_multipart()
+        out("PROBE", [m.hex() for m in msg])
+        if len(msg) != 2 or msg[1] != b"" or msg[0] != ARGS[0].encode():
+            fail("expected a probe from %r, got %r" % (ARGS[0], msg))
+        s.send_multipart([msg[0], b"hi"])
+        out("OK probe")
+
+    elif SCENARIO == "router-probing-client":
+        # A ROUTER with ZMQ_PROBE_ROUTER (and optionally ZMQ_CONNECT_ROUTING_ID):
+        # the peer replies to the probe with [our-id, "hello"].
+        s = make(zmq.ROUTER, ROUTING_ID=b"py-router", PROBE_ROUTER=1)
+        if len(ARGS) > 0:
+            s.setsockopt(zmq.CONNECT_ROUTING_ID, ARGS[0].encode())
+        attach(s)
+        msg = s.recv_multipart()
+        out("GOT", [m.hex() for m in msg])
+        expect_id = ARGS[0].encode() if len(ARGS) > 0 else b"lisp-router"
+        if msg != [expect_id, b"hello"]:
+            fail("unexpected %r" % msg)
+        out("OK probing-client")
+
+    elif SCENARIO == "router-connect-rid":
+        # libzmq ROUTER naming its peer with ZMQ_CONNECT_ROUTING_ID, then sending
+        # to that name once it is routable.
+        s = make(zmq.ROUTER, ROUTER_MANDATORY=1, CONNECT_ROUTING_ID=ARGS[0].encode())
+        attach(s)
+        deadline = time.time() + 8
+        while True:
+            try:
+                s.send_multipart([ARGS[0].encode(), b"hello"])
+                break
+            except zmq.ZMQError as e:
+                if e.errno != zmq.EHOSTUNREACH or time.time() > deadline:
+                    raise
+                time.sleep(0.02)
+        msg = s.recv_multipart()
+        if msg != [ARGS[0].encode(), b"back"]:
+            fail("unexpected %r" % msg)
+        out("OK connect-rid")
+
     else:
         fail("unknown scenario " + SCENARIO)
 except zmq.Again:

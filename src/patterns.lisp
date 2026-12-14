@@ -335,6 +335,15 @@ depth of the trie (the length of a topic) does not matter."
 (defmethod xhas-in ((s dealer-socket)) (any-readable-p s))
 (defmethod xhas-out ((s dealer-socket)) (any-writable-p s))
 
+;;; ZMQ_PROBE_ROUTER: ROUTER, DEALER and REQ announce themselves to each new peer
+;;; with an empty message, so a ROUTER peer learns their routing id at once.
+
+(defmethod xpipe-ready :around ((s socket) pipe)
+  (let ((ok (call-next-method)))
+    (when (and ok (opt s :probe-router) (member (socket-type s) '(:router :dealer :req)))
+      (mqueue-push (pipe-out pipe) (list +empty-frame+) :force t))
+    ok))
+
 ;;; REQ
 
 (defclass req-socket (socket)
@@ -442,7 +451,10 @@ depth of the trie (the length of a topic) does not matter."
       (setf next-id (logand (1+ next-id) #xFFFFFFFF)))))
 
 (defmethod xpipe-ready ((s router-socket) pipe)
-  (let ((id (metadata-get (pipe-peer-metadata pipe) "Identity")))
+  ;; A connection made with :connect-routing-id keeps that id, whatever the peer
+  ;; declares, on every reconnect.
+  (let ((id (or (pipe-connect-routing-id pipe)
+                (metadata-get (pipe-peer-metadata pipe) "Identity"))))
     (cond ((and id (plusp (length id)))
            (let ((existing (find-routable-pipe s id)))
              (when (and existing (not (eq existing pipe)))
@@ -475,6 +487,25 @@ depth of the trie (the length of a topic) does not matter."
           ((mqueue-push (pipe-out p) body) t)
           (mandatory nil)
           (t t))))
+
+(defun routing-id-in-use-p (s id)
+  "True if ID routes to a connected peer of S or was given to another connection
+by :connect-routing-id."
+  (or (find-routable-pipe s id)
+      (find-if (lambda (p)
+                 (and (not (pipe-terminated p)) (pipe-connect-routing-id p)
+                      (octets= (pipe-connect-routing-id p) id)))
+               (socket-pipes s))))
+
+(defun take-connect-routing-id (s)
+  "With S locked: the :connect-routing-id for the connection being made, or NIL.
+The option applies to one connect only, so it is cleared."
+  (let ((id (and (typep s 'router-socket) (opt s :connect-routing-id))))
+    (when id
+      (when (routing-id-in-use-p s id)
+        (zerror 'invalid-argument "Routing id ~S is already in use" id))
+      (remhash :connect-routing-id (socket-options s))
+      id)))
 
 (defmethod xhas-in ((s router-socket)) (any-readable-p s))
 (defmethod xhas-out ((s router-socket)) t)

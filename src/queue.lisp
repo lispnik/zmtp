@@ -96,7 +96,8 @@ first item covers the ones that follow it."
   (in-flight 0 :type fixnum) ; messages popped by an engine writer but not yet flushed
   (immediate nil)          ; ZMQ_IMMEDIATE: only writable while connected
   (match-mark 0 :type fixnum) ; PUB: last send that queued to this pipe, to queue once per send
-  (endpoint nil))
+  (endpoint nil)
+  (connect-routing-id nil)) ; ROUTER/STREAM: the id given by :connect-routing-id, kept across reconnects
 
 (defun pipe-writable-p (pipe)
   (and (not (pipe-terminated pipe))

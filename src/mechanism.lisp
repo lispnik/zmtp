@@ -16,6 +16,7 @@
    (routing-id :initarg :routing-id :initform nil)
    (zap-handler :initarg :zap-handler :initform nil)
    (zap-domain :initarg :zap-domain :initform "")
+   (zap-enforce :initarg :zap-enforce :initform nil) ; :zap-enforce-domain
    (peer-address :initarg :peer-address :initform "")
    (peer-metadata :initform nil :accessor mechanism-peer-metadata)
    (user-id :initform nil :accessor mechanism-user-id)
@@ -81,10 +82,17 @@ Returns (values body more command).")
   (nth-value 1 (parse-command body)))
 
 (defun zap-authenticate (m mechanism credentials)
-  "Run the ZAP hook, if any.  On rejection signal HANDSHAKE-ERROR carrying an ERROR reply."
-  (with-slots (zap-handler zap-domain peer-address routing-id) m
+  "Run the ZAP hook, if any.  On rejection signal HANDSHAKE-ERROR carrying an ERROR reply.
+Without a hook the peer is accepted, unless :zap-enforce-domain is set together with
+a :zap-domain (libzmq 4.3's ZMQ_ZAP_ENFORCE_DOMAIN): then the handshake fails."
+  (with-slots (zap-handler zap-domain peer-address routing-id zap-enforce) m
     (if (null zap-handler)
-        (setf (mechanism-user-id m) "")
+        (if (and zap-enforce (plusp (length zap-domain)))
+            ;; Not a HANDSHAKE-ERROR: like libzmq (EFAULT) this is reported as
+            ;; :handshake-failed-no-detail, and no ERROR command is sent.
+            (error 'zmtp-error :code :efault
+                               :message (format nil "No ZAP handler for ~A peer (:zap-enforce-domain)" mechanism))
+            (setf (mechanism-user-id m) ""))
         (multiple-value-bind (status user-id metadata)
             (funcall zap-handler
                      (list :domain zap-domain :address peer-address
@@ -115,7 +123,8 @@ Returns (values body more command).")
     (unless (eq state :expect-ready)
       (handshake-fail "Unexpected command after NULL handshake"))
     (accept-peer-metadata m (expect-command body "READY"))
-    (when (and zap-handler (plusp (length zap-domain)))
+    ;; As in libzmq, NULL consults ZAP only for a socket with a ZAP domain.
+    (when (plusp (length zap-domain))
       (zap-authenticate m "NULL" '()))
     (setf state :done)
     (values '() t)))
@@ -381,7 +390,8 @@ Returns (values body more command).")
   "OPTIONS is a function of one keyword returning the socket option value."
   (let ((common (list :socket-type socket-type :routing-id routing-id
                       :zap-handler zap-handler :peer-address (or peer-address "")
-                      :zap-domain (or (funcall options :zap-domain) ""))))
+                      :zap-domain (or (funcall options :zap-domain) "")
+                      :zap-enforce (and (funcall options :zap-enforce-domain) t))))
     (cond ((funcall options :curve-server)
            (let ((secret (key-octets (funcall options :curve-secretkey) :curve-secretkey)))
              (apply #'make-instance 'curve-server

@@ -367,3 +367,52 @@
         (is-true (zmtp::pipe-connected pipe)))
       (is-true (lisp-req-check req 1))
       (is-ok peer))))
+
+;;; ZMQ_PROBE_ROUTER and ZMQ_CONNECT_ROUTING_ID
+
+(test lisp-probe-router-to-libzmq-router
+  (with-ctx ()
+    (let* ((peer (start-peer "router-expect-probe" "bind" "lisp-probe"))
+           (dealer (sock :dealer :routing-id "lisp-probe" :probe-router t)))
+      (zmtp:connect dealer (peer-endpoint peer))
+      (is (string= "hi" (zmtp:recv-string dealer)))
+      (is-ok peer))))
+
+(test libzmq-probe-router-to-lisp-router
+  (with-ctx ()
+    (let* ((router (sock :router :routing-id "lisp-router"))
+           (ep (zmtp:bind router "tcp://127.0.0.1:*"))
+           (peer (start-peer "router-probing-client" ep)))
+      (is (equalp (list (ostr "py-router") (ostr "")) (zmtp:recv-multipart router)))
+      (zmtp:send-multipart router (list "py-router" "hello"))
+      (is-ok peer))))
+
+(test lisp-connect-routing-id-to-libzmq-router
+  ;; Our ROUTER names the libzmq ROUTER "srv" and probes it; libzmq answers the probe.
+  (with-ctx ()
+    (let* ((peer (start-peer "router-expect-probe" "bind" "lisp-router"))
+           (router (sock :router :routing-id "lisp-router" :probe-router t
+                                 :connect-routing-id "srv")))
+      (zmtp:connect router (peer-endpoint peer))
+      (is (equalp (list (ostr "srv") (ostr "hi")) (zmtp:recv-multipart router)))
+      (is-ok peer))))
+
+(test libzmq-connect-routing-id-to-lisp-router
+  (with-ctx ()
+    (let* ((router (sock :router :routing-id "ignored"))
+           (ep (zmtp:bind router "tcp://127.0.0.1:*"))
+           (peer (start-peer "router-connect-rid" ep "lisp")))
+      (let ((msg (zmtp:recv-multipart router)))
+        (is (equalp (ostr "hello") (second msg)))
+        (zmtp:send-multipart router (list (first msg) "back")))
+      (is-ok peer))))
+
+(test libzmq-probe-router-with-connect-routing-id
+  ;; libzmq names us "named" and probes; our reply goes to its declared id.
+  (with-ctx ()
+    (let* ((router (sock :router :routing-id "lisp-router"))
+           (ep (zmtp:bind router "tcp://127.0.0.1:*"))
+           (peer (start-peer "router-probing-client" ep "named")))
+      (is (equalp (list (ostr "py-router") (ostr "")) (zmtp:recv-multipart router)))
+      (zmtp:send-multipart router (list "py-router" "hello"))
+      (is-ok peer))))
