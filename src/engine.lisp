@@ -49,12 +49,16 @@
       (ignore-errors (sb-bsd-sockets:socket-shutdown (conn-raw conn) :direction :io)))))
 
 (defun conn-close (conn)
+  "Close CONN's fds.  Returns NIL, or an errno (possibly 0 when unknown) if closing
+one of them failed."
   (sb-thread:with-mutex ((conn-lock conn))
     (unless (conn-closed conn)
       (setf (conn-closed conn) t)
       (ignore-errors (sb-bsd-sockets:socket-shutdown (conn-raw conn) :direction :io))
-      (ignore-errors (cl:close (conn-out conn) :abort t))
-      (ignore-errors (cl:close (conn-in conn) :abort t)))))
+      (let ((failed nil))
+        (dolist (stream (list (conn-out conn) (conn-in conn)) failed)
+          (handler-case (cl:close stream :abort t)
+            (error () (setf failed (or failed (sb-alien:get-errno))))))))))
 
 ;;; Engine
 
@@ -401,7 +405,9 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
       (engine-stop e)
       (when (engine-writer e)
         (sb-thread:join-thread (engine-writer e) :default nil :timeout 5))
-      (conn-close (engine-conn e))
+      (let ((errno (conn-close (engine-conn e))))
+        (when errno
+          (engine-event e :close-failed errno)))
       (engine-event e :disconnected)
       (when (and (engine-attached e) (engine-raw-p e))
         (ignore-errors (engine-raw-notify e)))
