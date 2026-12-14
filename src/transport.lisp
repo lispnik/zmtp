@@ -962,8 +962,10 @@ already open (each costs a reader and a writer thread)."
         (remhash (inproc-binding-name b) (context-inproc-binds ctx))))))
 
 (defun inproc-metadata (s)
-  (list (cons "Socket-Type" (to-octets (socket-type-name (socket-type s))))
-        (cons "Identity" (or (opt s :routing-id) (make-octets 0)))))
+  (list* (cons "Socket-Type" (to-octets (socket-type-name (socket-type s))))
+         (cons "Identity" (or (opt s :routing-id) (make-octets 0)))
+         (loop for (name . value) in (opt s :metadata)
+               collect (cons name (to-octets value)))))
 
 (defun sum-hwm (a b)
   (if (or (zerop a) (zerop b)) 0 (+ a b)))

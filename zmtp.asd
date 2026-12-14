@@ -38,6 +38,7 @@
                              (:file "mechanism")
                              (:file "sockets")
                              (:file "features")
+                             (:file "options-metadata")
                              (:file "options-pubsub")
                              (:file "options-routing")
                              (:file "options-socks")

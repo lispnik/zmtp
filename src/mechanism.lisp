@@ -18,6 +18,8 @@
    (zap-domain :initarg :zap-domain :initform "")
    (zap-enforce :initarg :zap-enforce :initform nil) ; :zap-enforce-domain
    (peer-address :initarg :peer-address :initform "")
+   (metadata :initarg :metadata :initform nil
+             :documentation "The :metadata option: extra (name . value) properties to send.")
    (peer-metadata :initform nil :accessor mechanism-peer-metadata)
    (user-id :initform nil :accessor mechanism-user-id)
    (zap-metadata :initform nil :accessor mechanism-zap-metadata)))
@@ -45,11 +47,12 @@ Returns (values body more command).")
     (make-command "ERROR" (octets (min 255 (length r))) (subseq r 0 (min 255 (length r))))))
 
 (defun local-metadata (m)
-  (with-slots (socket-type routing-id) m
+  (with-slots (socket-type routing-id metadata) m
     (append (list (cons "Socket-Type" (socket-type-name socket-type)))
             (when (or (member socket-type '(:req :dealer :router))
                       (and routing-id (plusp (length routing-id))))
-              (list (cons "Identity" (or routing-id (make-octets 0))))))))
+              (list (cons "Identity" (or routing-id (make-octets 0)))))
+            metadata)))
 
 (defun accept-peer-metadata (m data &key (start 0))
   (let* ((props (decode-metadata data :start start))
@@ -388,12 +391,19 @@ without a domain, as in libzmq."
         ((= (length key) 32) (to-octets key))
         (t (error 'invalid-argument :message (format nil "Bad CURVE key for ~A" name)))))
 
+(defun mechanism-option-name (options)
+  "The :mechanism option: which mechanism MAKE-MECHANISM would choose, as libzmq reports it."
+  (cond ((or (funcall options :curve-server) (funcall options :curve-serverkey)) :curve)
+        ((or (funcall options :plain-server) (funcall options :plain-username)) :plain)
+        (t :null)))
+
 (defun make-mechanism (options &key socket-type routing-id zap-handler peer-address)
   "OPTIONS is a function of one keyword returning the socket option value."
   (let ((common (list :socket-type socket-type :routing-id routing-id
                       :zap-handler zap-handler :peer-address (or peer-address "")
                       :zap-domain (or (funcall options :zap-domain) "")
-                      :zap-enforce (and (funcall options :zap-enforce-domain) t))))
+                      :zap-enforce (and (funcall options :zap-enforce-domain) t)
+                      :metadata (funcall options :metadata))))
     (cond ((funcall options :curve-server)
            (let ((secret (key-octets (funcall options :curve-secretkey) :curve-secretkey)))
              (apply #'make-instance 'curve-server

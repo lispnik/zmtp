@@ -34,7 +34,7 @@
     :maxmsgsize -1 :router-mandatory nil :xpub-verbose nil
     :plain-server nil :plain-username nil :plain-password nil
     :curve-server nil :curve-publickey nil :curve-secretkey nil :curve-serverkey nil
-    :zap-domain ""
+    :zap-domain "" :metadata nil
     :immediate nil :conflate nil :ipv6 nil :connect-timeout 0 :stream-notify t
     :max-connections 1024
     :router-handover nil :req-correlate nil :req-relaxed nil :xpub-nodrop nil
@@ -131,6 +131,8 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
     (:type (socket-type s))
     (:last-endpoint (socket-last-endpoint s))
     (:rcvmore (socket-rcvmore s))
+    (:mechanism (mechanism-option-name (lambda (k) (with-socket-lock (s) (opt s k)))))
+    (:thread-safe nil)                  ; as libzmq for its non-draft types
     (:events (with-socket-lock (s)
                ;; Drain first: anything that changes after this pokes :fd again.
                (when (socket-wakeup s) (wakeup-drain (socket-wakeup s)))
@@ -145,6 +147,29 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
     (t (when (eq (getf +default-options+ key :missing) :missing)
          (zerror 'invalid-argument "Unknown socket option ~S" key))
        (with-socket-lock (s) (opt s key)))))
+
+(defun metadata-property-name-p (name)
+  "A ZMTP property name (1-255 of alnum and -_.+) starting with X-, as ZMQ_METADATA requires."
+  (and (stringp name)
+       (<= 3 (length name) 255)
+       (string-equal "X-" name :end2 2)
+       (every (lambda (c) (or (and (char< c (code-char 128)) (alphanumericp c))
+                              (find c "-_.+")))
+              name)))
+
+(defun validate-metadata-option (value)
+  "VALUE is an alist of (name . value) strings (values may also be octets).
+Returns a fresh copy, or signals INVALID-ARGUMENT."
+  (unless (listp value)
+    (zerror 'invalid-argument ":metadata must be an alist of (name . value), not ~S" value))
+  (loop for entry in value
+        unless (and (consp entry)
+                    (metadata-property-name-p (car entry))
+                    (typep (cdr entry) '(or string (vector (unsigned-byte 8)))))
+          do (zerror 'invalid-argument
+                     ":metadata entry ~S needs an X- property name (alnum and -_.+, ~
+                      at most 255 characters) and a string value" entry)
+        collect (cons (copy-seq (car entry)) (copy-seq (cdr entry)))))
 
 (defun (setf socket-option) (value s key)
   (case key
@@ -161,6 +186,8 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
        (when (and value (> (length value) 255))
          (zerror 'invalid-argument ":connect-routing-id is longer than 255 octets")))
      (check-transport-option key value)
+     (when (eq key :metadata)
+       (setf value (validate-metadata-option value)))
      (with-socket-lock (s)
        (setf (gethash key (socket-options s))
              (if (member key '(:routing-id :connect-routing-id)) (and value (to-octets value)) value))

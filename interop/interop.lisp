@@ -380,6 +380,45 @@
              (is (uiop:string-prefix-p "FAIL" (finish-peer bad)))))
       (zmtp:context-term *ctx* :timeout 3000))))
 
+;;; Custom metadata (:metadata, ZMQ_METADATA)
+
+(defun lisp-metadata-to-libzmq (mechanism &rest client-options)
+  "A Lisp REQ with X- properties talks to libzmq's REP, which checks them with
+zmq_msg_gets.  libzmq without drafts cannot send its own, but still reads ours."
+  (with-ctx ()
+    (let* ((peer (start-peer "metadata-rep" "bind" 3 (string-downcase mechanism)
+                             (if (eq mechanism :curve) *server-secret* "-")
+                             "X-Foo=bar" "X-Trace-Id=abc.123+x" "Socket-Type=REQ"))
+           (ep (peer-endpoint peer))
+           (draft (find "DRAFT yes" (peer-lines peer) :test #'string=))
+           (req (apply #'sock :req
+                       :metadata '(("X-Foo" . "bar") ("X-Trace-Id" . "abc.123+x"))
+                       client-options)))
+      (zmtp:connect req ep)
+      (is-true (lisp-req-check req 3))
+      (when draft
+        (is (string= "yes" (zmtp:message-property req "X-From-Libzmq"))))
+      (is-ok peer))))
+
+(test lisp-metadata-to-libzmq-null
+  (lisp-metadata-to-libzmq :null))
+
+(test lisp-metadata-to-libzmq-plain
+  (lisp-metadata-to-libzmq :plain :plain-username "admin" :plain-password "secret"))
+
+(test lisp-metadata-to-libzmq-curve
+  (lisp-metadata-to-libzmq :curve :curve-serverkey *server-public*
+                                  :curve-publickey *client-public* :curve-secretkey *client-secret*))
+
+(test libzmq-accepts-lisp-server-metadata
+  ;; libzmq as the client must take a READY carrying our X- properties.
+  (with-ctx ()
+    (let* ((rep (sock :rep :metadata '(("X-Server" . "lisp") ("X-Empty" . ""))))
+           (ep (zmtp:bind rep "tcp://127.0.0.1:*"))
+           (peer (start-peer "req-client" ep 5)))
+      (is-true (lisp-echo rep 5))
+      (is-ok peer))))
+
 ;;; Heartbeats
 
 (test libzmq-heartbeats-answered

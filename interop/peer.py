@@ -248,6 +248,42 @@ try:
         req_check(s, int(ARGS[0]), size=100000)
         out("OK curve-client")
 
+    elif SCENARIO == "metadata-rep":
+        # ARGS: n mechanism(null|plain|curve) server-secret|- NAME=VALUE...
+        # Checks each request's properties (zmq_msg_gets) and echoes it.  With a
+        # draft libzmq it also sends X-From-Libzmq via ZMQ_METADATA.
+        n, mech, secret, expected = int(ARGS[0]), ARGS[1], ARGS[2], ARGS[3:]
+        draft = zmq.has("draft")
+        out("DRAFT", "yes" if draft else "no")
+        a = None
+        if mech == "plain":
+            a = auth(passwords={"admin": "secret"})
+            s = make(zmq.REP, PLAIN_SERVER=1)
+        elif mech == "curve":
+            a = auth(curve=KeyCheck(None))
+            s = make(zmq.REP, CURVE_SERVER=1, CURVE_SECRETKEY=secret.encode())
+        else:
+            s = make(zmq.REP)
+        if draft:
+            s.setsockopt(getattr(zmq, "METADATA", 95), b"X-From-Libzmq:yes")
+        attach(s)
+        try:
+            for _ in range(n):
+                frames = s.recv_multipart(copy=False)
+                for pair in expected:
+                    name, value = pair.split("=", 1)
+                    try:
+                        got = frames[0].get(name)
+                    except zmq.ZMQError as e:
+                        fail("no property %s (%s)" % (name, e))
+                    if got != value:
+                        fail("property %s is %r, expected %r" % (name, got, value))
+                s.send_multipart([f.bytes for f in frames])
+            out("OK metadata-rep")
+        finally:
+            if a:
+                a.stop()
+
     elif SCENARIO == "heartbeat-pair":
         s = make(zmq.PAIR, HEARTBEAT_IVL=100, HEARTBEAT_TIMEOUT=400)
         mon = s.get_monitor_socket(zmq.EVENT_DISCONNECTED | zmq.EVENT_ACCEPTED | zmq.EVENT_CONNECTED)
