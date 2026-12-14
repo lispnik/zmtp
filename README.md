@@ -85,7 +85,11 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
 `:ipv6`, `:connect-timeout` (0 = until the OS gives up), `:tcp-keepalive
 :tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl` (-1 = OS default),
 `:max-connections`, `:stream-notify` (T), `:router-handover`, `:req-correlate`,
-`:req-relaxed`, `:xpub-nodrop`; read-only `:type :last-endpoint :rcvmore :events
+`:req-relaxed`, `:xpub-nodrop`, `:xpub-manual`, `:xpub-welcome-msg`, `:xpub-verboser`,
+`:invert-matching`, `:probe-router`, `:connect-routing-id`, `:zap-enforce-domain`,
+`:sndbuf :rcvbuf` (-1 = OS default), `:tos`, `:bindtodevice`, `:tcp-accept-filter`,
+`:ipc-filter-uid :ipc-filter-gid :ipc-filter-pid`, `:reconnect-stop`, `:socks-proxy
+:socks-username :socks-password`; read-only `:type :last-endpoint :rcvmore :events
 :fd`.
 
 Two defaults differ from libzmq, because each connection here costs a reader and a writer
@@ -140,6 +144,57 @@ thread:
 - `:xpub-nodrop` — a PUB/XPUB socket whose matching subscriber is at its HWM does not
   drop the message: `send` waits (honouring `:sndtimeo`), or signals `again` with
   `:dontwait`. Nothing is sent to any subscriber until every one has room.
+- `:xpub-manual` (XPUB) — subscriptions from peers are not applied. Every subscribe and
+  cancel, duplicates included, is passed up to `recv`, and the application decides what
+  each peer gets by calling `subscribe`/`unsubscribe` on the XPUB, which apply to the
+  peer whose subscription it last received (as libzmq's `ZMQ_SUBSCRIBE` on a manual
+  XPUB). When a peer disconnects, cancels for its topics are passed up. `subscribe` on
+  an XPUB without this option signals `invalid-argument`.
+- `:xpub-welcome-msg` (XPUB) — sent to every subscriber as soon as its connection is
+  ready, including after reconnects. As in libzmq, a SUB receives it only if it
+  subscribes to a prefix of it.
+- `:xpub-verboser` (XPUB) — like `:xpub-verbose`, and every cancel is passed up too,
+  including those for a departing peer's topics.
+- `:invert-matching` (PUB, XPUB, SUB, XSUB) — a publisher sends each message only to
+  peers with no matching subscription (including peers with none at all); a subscriber
+  delivers only messages matching none of its subscriptions. Set it on both sides.
+- `:probe-router` (ROUTER, DEALER, REQ) — sends an empty message to each peer as soon
+  as the connection is made (again after each reconnect), so a ROUTER peer learns this
+  socket's routing id at once. A ROUTER receives it as `[routing-id, ""]`.
+- `:connect-routing-id` (ROUTER, STREAM) — the routing id (at most 255 octets) for the
+  peer of the next `connect` only, overriding any Identity the peer declares; `connect`
+  clears it, and the connection keeps the id across reconnects. An id already in use
+  makes `connect` signal `invalid-argument` and leaves the option set.
+- `:zap-enforce-domain` — when no ZAP handler is available, the handshake fails instead
+  of accepting the peer: always for PLAIN and CURVE, and for NULL when `:zap-domain` is
+  set (NULL never consults ZAP without one). The monitor reports
+  `:handshake-failed-no-detail`.
+- `:sndbuf`, `:rcvbuf` — SO_SNDBUF and SO_RCVBUF on TCP and IPC sockets (listening,
+  connecting and accepted). macOS still grows a TCP receive buffer as data flows, so
+  there `:rcvbuf` is only the starting size.
+- `:tos` — IP_TOS, and IPV6_TCLASS on IPv6 sockets.
+- `:bindtodevice` (an interface name) — SO_BINDTODEVICE on Linux (which usually needs
+  CAP_NET_RAW), IP_BOUND_IF/IPV6_BOUND_IF on macOS.
+- `:tcp-accept-filter` — a list of addresses or CIDR masks, e.g. `'("10.0.0.0/8" "::1")`;
+  NIL (the default) accepts everyone. Setting it replaces the whole filter (libzmq adds
+  one mask per call). Other TCP peers are closed at once with an `:accept-failed`
+  monitor event.
+- `:ipc-filter-uid`, `:ipc-filter-gid`, `:ipc-filter-pid` — lists of integers checked
+  against an IPC peer's credentials. When any is set, a peer must match one entry of
+  one of them, or it is closed with `:accept-failed`. The gid filter matches the peer's
+  effective gid only (libzmq also accepts supplementary group members).
+- `:reconnect-stop` — a list of `:conn-refused`, `:handshake-failed` and
+  `:after-disconnect`. When a listed condition ends a connect attempt, the endpoint
+  stops reconnecting and drops its queued messages. `:after-disconnect` is accepted for
+  compatibility: `disconnect` always stops reconnection here.
+- `:socks-proxy` (`"host:port"`), `:socks-username`, `:socks-password` — each `tcp://`
+  connect (and reconnect) goes through this SOCKS5 proxy (RFC 1928), which is asked to
+  CONNECT to the endpoint before the ZMTP handshake. Host names are passed to the proxy
+  to resolve; IP literals are sent as addresses. With a username, username/password
+  authentication (RFC 1929) is offered as well as none. Any failure counts as a failed
+  connection (`:connect-retried`, the usual backoff); the proxy handshake gives up after
+  `:handshake-ivl` and stops at once when the socket closes. Binds, ipc and inproc
+  ignore it, and an empty string means no proxy.
 
 ZAP: the `:zap-handler` hook given to `make-context` is used when set. Otherwise, if a
 socket in the context is bound to `inproc://zeromq.zap.01`, authentication requests go
@@ -147,7 +202,7 @@ to it using the ZAP protocol (RFC 27), as in libzmq; a REP or ROUTER handler the
 `["1.0", request-id, domain, address, identity, mechanism, credentials...]` and replies
 `["1.0", request-id, status-code, status-text, user-id, metadata]`. Requests time out
 after 10 s, and a handler that fails or answers malformed replies counts as `"500"`.
-With neither, every peer is accepted. As in libzmq, a NULL-mechanism socket consults ZAP
+With neither, every peer is accepted (unless `:zap-enforce-domain` is set). As in libzmq, a NULL-mechanism socket consults ZAP
 only when its `:zap-domain` is set.
 
 `proxy` with a `control` socket (usually a PAIR or SUB) is steerable: the commands
@@ -303,9 +358,12 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
 - SBCL only: it uses `sb-bsd-sockets`, `sb-thread` and `sb-sys`.
 - Host name lookup blocks the connecting thread (not the caller of `connect`), and a
   slow lookup is not cut short by closing the socket.
-- Non-blocking connects, scoped IPv6 addresses and keepalive tuning need the per-OS
-  constants this library knows: Linux, macOS and FreeBSD. Elsewhere connects block,
-  scopes are rejected and only `:tcp-keepalive` itself takes effect.
+- Non-blocking connects, scoped IPv6 addresses, keepalive tuning, `:sndbuf`, `:rcvbuf`,
+  `:tos` and the IPC peer filters need the per-OS constants this library knows: Linux,
+  macOS and FreeBSD. Elsewhere connects block, scopes are rejected, only
+  `:tcp-keepalive` itself takes effect, the buffer and TOS options are ignored and
+  setting an IPC filter signals `not-supported`. `:bindtodevice` and `:ipc-filter-pid`
+  work on Linux and macOS only; elsewhere setting them signals `not-supported`.
 - Peers must speak ZMTP 3.x. ZMTP 1.0/2.0 (libzmq < 3.2) is not supported.
 - Not implemented: draft socket types (CLIENT/SERVER, RADIO/DISH, …).
 - `:connect-delayed`, `:bind-failed` and `:close-failed` monitor events are never emitted

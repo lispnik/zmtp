@@ -198,7 +198,7 @@
 
 ;;; Tests
 
-(defun pending-events (mon)
+(defun socks-pending-events (mon)
   "The events already queued on MON, as (event value endpoint) lists."
   (loop for e = (handler-case (multiple-value-list (zmtp:recv-event mon :dontwait t))
                   (zmtp:again () nil))
@@ -291,7 +291,7 @@
         (is (wait-until (lambda () (>= (count :rejected (socks-log proxy) :key (lambda (e) (getf e :auth)))
                                        2)))
             "the session keeps retrying")
-        (is (null (find :connected (pending-events mon) :key #'first))
+        (is (null (find :connected (socks-pending-events mon) :key #'first))
             "a failed SOCKS handshake is not a connection")
         ;; Fix the server side: the next retry gets through.
         (setf (socks-credentials proxy) '("alice" . "wrong"))
