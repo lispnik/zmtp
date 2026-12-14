@@ -282,19 +282,34 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
             (when cnt (set-tcp-keepalive-option raw :cnt cnt))
             (when intvl (set-tcp-keepalive-option raw :intvl intvl))))))))
 
+(defun tcp-connect-host (s host port stopped-p)
+  "TCP-CONNECT to HOST:PORT, trying each address of a host name in turn."
+  (let ((last-error nil))
+    (dolist (candidate (resolve-addresses host (opt s :ipv6))
+                       (error last-error))
+      (handler-case
+          (return (tcp-connect s (car candidate) (cdr candidate) port stopped-p))
+        (socket-closed (c) (error c))
+        (error (c) (setf last-error c))))))
+
 (defun open-raw-connection (s address &optional (stopped-p (constantly nil)))
   "Connect to a parsed :tcp/:ipc address; returns an sb-bsd-sockets socket.  For a
-host name each of its addresses is tried in turn."
+host name each of its addresses is tried in turn.  With :socks-proxy set, a tcp
+connection is made through that SOCKS5 proxy."
   (ecase (first address)
     (:tcp
      (destructuring-bind (host port) (rest address)
-       (let ((last-error nil))
-         (dolist (candidate (resolve-addresses host (opt s :ipv6))
-                            (error last-error))
-           (handler-case
-               (return (tcp-connect s (car candidate) (cdr candidate) port stopped-p))
-             (socket-closed (c) (error c))
-             (error (c) (setf last-error c)))))))
+       (let ((proxy (socks-proxy-address s)))
+         (if (not proxy)
+             (tcp-connect-host s host port stopped-p)
+             (let ((raw (tcp-connect-host s (car proxy) (cdr proxy) stopped-p))
+                   (ok nil))
+               (unwind-protect
+                    (progn (socks-handshake s raw host port stopped-p)
+                           (setf ok t)
+                           raw)
+                 (unless ok
+                   (ignore-errors (sb-bsd-sockets:socket-close raw)))))))))
     (:ipc
      (let ((raw (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
        (handler-case
@@ -314,6 +329,142 @@ host name each of its addresses is tried in turn."
       (endpoint-stop ep)
       (zerror 'socket-closed "Socket closed"))
     ep))
+
+;;; SOCKS5 client (RFC 1928, with RFC 1929 username/password authentication)
+;;;
+;;; As in libzmq, the proxy is reached by an ordinary TCP connect, then asked to
+;;; CONNECT to the endpoint's host, sent as a domain name unless it is an address
+;;; literal so the proxy does the name lookup.  The ZMTP handshake follows on the
+;;; same connection.  Any failure fails the connection attempt, so the session
+;;; retries with its usual backoff.
+
+(defun socks-proxy-address (s)
+  "The :socks-proxy option as (host . port), or NIL when no proxy is set."
+  (let ((proxy (opt s :socks-proxy)))
+    (unless (or (null proxy) (equal proxy ""))
+      (let ((address (and (stringp proxy)
+                          (ignore-errors (parse-endpoint (format nil "tcp://~A" proxy))))))
+        (unless (and address
+                     (plusp (third address))
+                     (not (member (second address) '("" "*") :test #'string=)))
+          (zerror 'invalid-argument "Bad :socks-proxy ~S, expected \"host:port\"" proxy))
+        (cons (second address) (third address))))))
+
+(defun socks-credential (s key)
+  "The :socks-username or :socks-password option as octets (NIL counts as empty)."
+  (let ((v (handler-case (to-octets (opt s key))
+             (error () (zerror 'invalid-argument "Bad ~S: ~S" key (opt s key))))))
+    (when (> (length v) 255)
+      (zerror 'invalid-argument "~S is longer than 255 octets" key))
+    v))
+
+(defun socks-check-options (s)
+  "Signal INVALID-ARGUMENT now for SOCKS options that could never work."
+  (when (socks-proxy-address s)
+    (socks-credential s :socks-username)
+    (socks-credential s :socks-password)))
+
+(defun socks-connect-request (host port)
+  "A SOCKS5 CONNECT request for HOST:PORT: ATYP 1 or 4 for an IPv4 or IPv6 literal
+(any IPv6 scope is dropped), else ATYP 3 with HOST as a domain name."
+  (let* ((bare (split-scope host))
+         (v4 (parse-ipv4 bare))
+         (v6 (and (not v4) (parse-ipv6 bare)))
+         (port-octets (make-octets 2)))
+    (put-u16be port-octets 0 port)
+    (concat-octets (octets 5 1 0)
+                   (cond (v4 (concat-octets (octets 1) v4))
+                         (v6 (concat-octets (octets 4) v6))
+                         (t (let ((name (to-octets host)))
+                              (unless (<= 1 (length name) 255)
+                                (error 'host-unreachable
+                                       :message (format nil "SOCKS: host name ~S too long" host)))
+                              (concat-octets (octets 3 (length name)) name))))
+                   port-octets)))
+
+(defparameter +socks-replies+
+  #("succeeded" "general SOCKS server failure" "connection not allowed by ruleset"
+    "network unreachable" "host unreachable" "connection refused" "TTL expired"
+    "command not supported" "address type not supported"))
+
+(defun socks-handshake (s raw host port stopped-p)
+  "Ask the SOCKS5 proxy connected on RAW to CONNECT to HOST:PORT.  Gives up when
+STOPPED-P returns true, or after :handshake-ivl ms (else :connect-timeout ms; when
+both are 0, only when the proxy closes the connection)."
+  (let* ((fd (sb-bsd-sockets:socket-file-descriptor raw))
+         (timeout (find-if (lambda (v) (and (integerp v) (plusp v)))
+                           (list (opt s :handshake-ivl) (opt s :connect-timeout))))
+         (deadline (and timeout (+ (now-ms) timeout)))
+         (username (socks-credential s :socks-username))
+         (password (socks-credential s :socks-password)))
+    (labels ((fail (fmt &rest args)
+               (error 'host-unreachable
+                      :message (format nil "SOCKS proxy: ~?" fmt args)))
+             (wait (direction)
+               (loop
+                 (when (funcall stopped-p)
+                   (error 'socket-closed :message "Connect cancelled"))
+                 (when (and deadline (>= (now-ms) deadline))
+                   (fail "no answer within ~D ms" timeout))
+                 (when (sb-sys:wait-until-fd-usable fd direction 0.1)
+                   (return))))
+             (send-all (v)
+               (let ((sent 0))
+                 (loop while (< sent (length v))
+                       do (wait :output)
+                          (let ((n (handler-case
+                                       (sb-bsd-sockets:socket-send raw (subseq v sent) nil)
+                                     (error (c) (fail "send: ~A" c)))))
+                            (when n (incf sent n))))))
+             (recv-n (n)
+               (let ((v (make-octets n)) (buf (make-octets n)) (got 0))
+                 (loop while (< got n)
+                       do (wait :input)
+                          (let ((k (handler-case
+                                       (nth-value 1 (sb-bsd-sockets:socket-receive
+                                                     raw buf (- n got) :dontwait t))
+                                     (error (c) (fail "receive: ~A" c)))))
+                            (cond ((null k))
+                                  ((zerop k) (fail "connection closed during the handshake"))
+                                  (t (replace v buf :start1 got :end2 k)
+                                     (incf got k)))))
+                 v))
+             (recv-u8 () (aref (recv-n 1) 0)))
+      ;; Method selection: no authentication, plus username/password when a
+      ;; username is set.
+      (let ((auth (plusp (length username))))
+        (send-all (if auth (octets 5 2 0 2) (octets 5 1 0)))
+        (let ((reply (recv-n 2)))
+          (unless (= (aref reply 0) 5)
+            (fail "not a SOCKS5 server (version ~D)" (aref reply 0)))
+          (case (aref reply 1)
+            (0)
+            (2 (unless auth (fail "chose username/password authentication, which was not offered"))
+             (send-all (concat-octets (octets 1 (length username)) username
+                                 (octets (length password)) password))
+             (let ((status (recv-n 2)))
+               (unless (zerop (aref status 1))
+                 (fail "username/password rejected"))))
+            (#xff (fail "no acceptable authentication method"))
+            (t (fail "chose unoffered authentication method ~D" (aref reply 1))))))
+      ;; CONNECT
+      (send-all (socks-connect-request host port))
+      (let ((reply (recv-n 4)))
+        (unless (= (aref reply 0) 5)
+          (fail "bad reply version ~D" (aref reply 0)))
+        (unless (zerop (aref reply 1))
+          (let ((code (aref reply 1)))
+            (fail "CONNECT to ~A:~D refused: ~A" host port
+                  (if (< code (length +socks-replies+))
+                      (aref +socks-replies+ code)
+                      (format nil "error ~D" code)))))
+        ;; Consume the bound address so the ZMTP stream starts clean.
+        (recv-n (+ 2 (case (aref reply 3)
+                    (1 4)
+                    (4 16)
+                    (3 (recv-u8))
+                    (t (fail "bad address type ~D in reply" (aref reply 3)))))))
+      raw)))
 
 ;;; Listener (bind side of tcp/ipc)
 
@@ -513,6 +664,8 @@ already open (each costs a reader and a writer thread)."
       (socket-terminate-pipe (session-socket session) (session-pipe session)))))
 
 (defun connect-endpoint (s endpoint address)
+  (when (eq (first address) :tcp)
+    (socks-check-options s))
   (let* ((session (make-instance 'session :socket s :name endpoint :address address))
          (pipe (socket-make-pipe s (session-sig session) :immediate t)))
     (setf (pipe-owner pipe) session
