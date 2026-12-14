@@ -83,11 +83,13 @@ Returns (values body more command).")
 
 (defun zap-authenticate (m mechanism credentials)
   "Run the ZAP hook, if any.  On rejection signal HANDSHAKE-ERROR carrying an ERROR reply.
-Without a hook the peer is accepted, unless :zap-enforce-domain is set together with
-a :zap-domain (libzmq 4.3's ZMQ_ZAP_ENFORCE_DOMAIN): then the handshake fails."
+Without a hook the peer is accepted, unless :zap-enforce-domain is set (libzmq 4.3's
+ZMQ_ZAP_ENFORCE_DOMAIN): then the handshake fails.  NULL only gets here when the socket
+has a :zap-domain; PLAIN and CURVE always do, so enforcement applies to them even
+without a domain, as in libzmq."
   (with-slots (zap-handler zap-domain peer-address routing-id zap-enforce) m
     (if (null zap-handler)
-        (if (and zap-enforce (plusp (length zap-domain)))
+        (if zap-enforce
             ;; Not a HANDSHAKE-ERROR: like libzmq (EFAULT) this is reported as
             ;; :handshake-failed-no-detail, and no ERROR command is sent.
             (error 'zmtp-error :code :efault

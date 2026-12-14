@@ -252,4 +252,5 @@
     (with-ctx ()
       (is (delivers :zap-domain "d"))
       (is (not (delivers :zap-domain "d" :zap-enforce-domain t)))
-      (is (delivers :zap-enforce-domain t) "no domain: nothing to enforce"))))
+      ;; As in libzmq, PLAIN and CURVE always need a handler under enforcement.
+      (is (not (delivers :zap-enforce-domain t)) "no domain: PLAIN still enforced"))))

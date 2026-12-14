@@ -183,7 +183,7 @@
 
 ;;; Helpers
 
-(defun endpoint-port (ep)
+(defun endpoint-port-string (ep)
   (subseq ep (1+ (position #\: ep :from-end t))))
 
 (defun req-rep-round-trip (req rep &optional (text "through the proxy"))
@@ -235,7 +235,7 @@
 (test socks-req-rep-by-name-and-by-ip
   (with-socks-server (proxy)
     (with-ctx ()
-      (let* ((rep (sock :rep)) (port (endpoint-port (bind-fresh rep :tcp)))
+      (let* ((rep (sock :rep)) (port (endpoint-port-string (bind-fresh rep :tcp)))
              (by-name (sock :req :socks-proxy (socks-proxy-of proxy)))
              (by-ip (sock :req :socks-proxy (socks-proxy-of proxy))))
         (connect by-name (format nil "tcp://localhost:~A" port))
@@ -256,7 +256,7 @@
       (with-socks-server (proxy)
         (with-ctx ()
           (let* ((pull (sock :pull :ipv6 t))
-                 (port (endpoint-port (bind pull "tcp://[::1]:*")))
+                 (port (endpoint-port-string (bind pull "tcp://[::1]:*")))
                  (push (sock :push :socks-proxy (socks-proxy-of proxy))))
             (connect push (format nil "tcp://[::1]:~A" port))
             (send push "v6 via socks")
@@ -267,7 +267,7 @@
 (test socks-username-password-accepted
   (with-socks-server (proxy :credentials '("alice" . "s3cret"))
     (with-ctx ()
-      (let* ((rep (sock :rep)) (port (endpoint-port (bind-fresh rep :tcp)))
+      (let* ((rep (sock :rep)) (port (endpoint-port-string (bind-fresh rep :tcp)))
              (req (sock :req :socks-proxy (socks-proxy-of proxy)
                              :socks-username "alice" :socks-password "s3cret")))
         (connect req (format nil "tcp://127.0.0.1:~A" port))
@@ -279,7 +279,7 @@
 (test socks-username-password-rejected-then-fixed
   (with-socks-server (proxy :credentials '("alice" . "right"))
     (with-ctx ()
-      (let* ((rep (sock :rep)) (port (endpoint-port (bind-fresh rep :tcp)))
+      (let* ((rep (sock :rep)) (port (endpoint-port-string (bind-fresh rep :tcp)))
              (ep (format nil "tcp://127.0.0.1:~A" port))
              (req (sock :req :reconnect-ivl 50 :socks-proxy (socks-proxy-of proxy)
                              :socks-username "alice" :socks-password "wrong"))
@@ -300,7 +300,7 @@
 (test socks-auth-required-but-no-username
   (with-socks-server (proxy :credentials '("alice" . "pw"))
     (with-ctx ()
-      (let* ((rep (sock :rep)) (port (endpoint-port (bind-fresh rep :tcp)))
+      (let* ((rep (sock :rep)) (port (endpoint-port-string (bind-fresh rep :tcp)))
              (req (sock :req :reconnect-ivl 50 :socks-proxy (socks-proxy-of proxy))))
         (connect req (format nil "tcp://127.0.0.1:~A" port))
         (send req "hello")
@@ -315,7 +315,7 @@
 (test socks-refused-connect-retries
   (with-socks-server (proxy :mode :refuse)
     (with-ctx ()
-      (let* ((rep (sock :rep)) (port (endpoint-port (bind-fresh rep :tcp)))
+      (let* ((rep (sock :rep)) (port (endpoint-port-string (bind-fresh rep :tcp)))
              (ep (format nil "tcp://localhost:~A" port))
              (req (sock :req :reconnect-ivl 50 :socks-proxy (socks-proxy-of proxy)))
              (mon (monitored req)))
