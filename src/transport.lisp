@@ -133,6 +133,7 @@ a name's IPv6 addresses first."
 (defparameter +af-inet6+ #+linux 10 #+darwin 30 #+freebsd 28 #-(or linux darwin freebsd) nil)
 (defparameter +einprogress+ #+linux 115 #+(or darwin freebsd) 36 #-(or linux darwin freebsd) nil)
 (defparameter +eaddrinuse+ #+linux 98 #+(or darwin freebsd) 48 #-(or linux darwin freebsd) nil)
+(defparameter +econnrefused+ #+linux 111 #+(or darwin freebsd) 61 #-(or linux darwin freebsd) nil)
 (defparameter +sol-socket+ #+linux 1 #+(or darwin freebsd) #xffff #-(or linux darwin freebsd) nil)
 (defparameter +so-error+ #+linux 4 #+(or darwin freebsd) #x1007 #-(or linux darwin freebsd) nil)
 
@@ -222,17 +223,25 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
          (fd (sb-bsd-sockets:socket-file-descriptor raw))
          (ok nil))
     (flet ((fail (fmt &rest args)
-             (error 'host-unreachable :message (apply #'format nil fmt args))))
+             (error 'host-unreachable :message (apply #'format nil fmt args)))
+           (fail-errno (errno)
+             (error (if (eql errno +econnrefused+) 'connection-refused 'host-unreachable)
+                    :message (format nil "connect: ~A" (if errno (sb-int:strerror errno) "failed")))))
       (unwind-protect
            (progn
+             ;; Buffer sizes before the SYN, so the window scale reflects :rcvbuf.
+             (apply-buffer-and-tos-options s raw)
+             (apply-bindtodevice s raw)
              (if (not (raw-calls-supported-p))
-                 (sb-bsd-sockets:socket-connect raw address port)
+                 (handler-case (sb-bsd-sockets:socket-connect raw address port)
+                   (sb-bsd-sockets:connection-refused-error (c)
+                     (error 'connection-refused :message (princ-to-string c))))
                  (progn
                    (setf (sb-bsd-sockets:non-blocking-mode raw) t)
                    (multiple-value-bind (done errno) (%sys-connect fd (make-sockaddr address port scope-id))
                      (unless done
                        (unless (eql errno +einprogress+)
-                         (fail "connect: ~A" (sb-int:strerror errno)))
+                         (fail-errno errno))
                        (let* ((timeout (opt s :connect-timeout))
                               (deadline (and timeout (plusp timeout) (+ (now-ms) timeout))))
                          (loop
@@ -244,8 +253,10 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
                              (return))))
                        (let ((err (getsockopt-int fd +sol-socket+ +so-error+)))
                          (unless (eql err 0)
-                           (fail "connect: ~A" (if err (sb-int:strerror err) "failed"))))))
+                           (fail-errno err)))))
                    (setf (sb-bsd-sockets:non-blocking-mode raw) nil)))
+             ;; Again, as macOS resets the buffer sizes when the connection is set up.
+             (apply-buffer-and-tos-options s raw)
              (apply-tcp-options s raw)
              (setf ok t)
              raw)
@@ -291,6 +302,212 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
           (return (tcp-connect s (car candidate) (cdr candidate) port stopped-p))
         (socket-closed (c) (error c))
         (error (c) (setf last-error c))))))
+;;; Buffer sizes, type of service, interface binding, accept filters and IPC peer
+;;; credentials (:sndbuf :rcvbuf :tos :bindtodevice :tcp-accept-filter :ipc-filter-*)
+
+(defconstant +ipproto-ip+ 0)
+(defconstant +ipproto-ipv6+ 41)
+
+(defparameter +so-sndbuf+ #+linux 7 #+(or darwin freebsd) #x1001 #-(or linux darwin freebsd) nil)
+(defparameter +so-rcvbuf+ #+linux 8 #+(or darwin freebsd) #x1002 #-(or linux darwin freebsd) nil)
+(defparameter +ip-tos+ #+linux 1 #+(or darwin freebsd) 3 #-(or linux darwin freebsd) nil)
+(defparameter +ipv6-tclass+ #+linux 67 #+darwin 36 #+freebsd 61 #-(or linux darwin freebsd) nil)
+(defparameter +so-bindtodevice+ #+linux 25 #-linux nil)
+(defparameter +ip-bound-if+ #+darwin 25 #-darwin nil)
+(defparameter +ipv6-bound-if+ #+darwin 125 #-darwin nil)
+(defparameter +so-peercred+ #+linux 17 #-linux nil)
+(defparameter +local-peerpid+ #+darwin 2 #-darwin nil
+  "getsockopt name (at level SOL_LOCAL, 0) for the pid of a unix-domain peer.")
+
+(defun bindtodevice-supported-p ()
+  (and (or +so-bindtodevice+ +ip-bound-if+) t))
+
+(defun ipc-credentials-supported-p ()
+  #+(or linux darwin freebsd) t
+  #-(or linux darwin freebsd) nil)
+
+(defun ipc-pid-supported-p ()
+  (and (or +so-peercred+ +local-peerpid+) t))
+
+(define-condition connection-refused (host-unreachable) ()
+  (:documentation "A connect attempt was actively refused (ECONNREFUSED)."))
+
+(defun setsockopt-octets (fd level name octets)
+  "Set a socket option from the bytes of OCTETS.  Returns T on success."
+  (sb-sys:with-pinned-objects (octets)
+    (zerop (sb-alien:alien-funcall
+            (sb-alien:extern-alien "setsockopt"
+                                   (function sb-alien:int sb-alien:int sb-alien:int sb-alien:int
+                                             sb-sys:system-area-pointer sb-alien:unsigned-int))
+            fd level name (sb-sys:vector-sap octets) (length octets)))))
+
+(defun getsockopt-octets (fd level name size)
+  "Read up to SIZE bytes of a socket option, or NIL if it cannot be read."
+  (let ((buf (make-octets size)))
+    (sb-alien:with-alien ((len sb-alien:unsigned-int size))
+      (sb-sys:with-pinned-objects (buf)
+        (and (zerop (sb-alien:alien-funcall
+                     (sb-alien:extern-alien "getsockopt"
+                                            (function sb-alien:int sb-alien:int sb-alien:int sb-alien:int
+                                                      sb-sys:system-area-pointer (* sb-alien:unsigned-int)))
+                     fd level name (sb-sys:vector-sap buf) (sb-alien:addr len)))
+             (subseq buf 0 (min len size)))))))
+
+(defun get-host-order (v offset size)
+  "The SIZE-octet unsigned integer at OFFSET in V, in the machine's own byte order."
+  (let ((n 0))
+    (dotimes (i size n)
+      (setf n (logior n (ash (aref v (+ offset #+big-endian (- size 1 i) #-big-endian i))
+                             (* 8 i)))))))
+
+(defun parse-address-mask (string)
+  "Parse an accept-filter entry, \"10.0.0.0/8\", \"::1\" or the like, into
+(address-vector . prefix-bits), or NIL if it is malformed."
+  (when (stringp string)
+    (let* ((slash (position #\/ string))
+           (address (let ((a (subseq string 0 slash))) (or (parse-ipv4 a) (parse-ipv6 a))))
+           (max-bits (and address (* 8 (length address))))
+           (bits (if slash
+                     (and (< (1+ slash) (length string))
+                          (every #'digit-char-p (subseq string (1+ slash)))
+                          (parse-integer string :start (1+ slash)))
+                     max-bits)))
+      (and address bits (<= 0 bits max-bits) (cons address bits)))))
+
+(defun v4-mapped (address)
+  "The IPv4 address inside an IPv4-mapped IPv6 address (::ffff:a.b.c.d), else NIL."
+  (and (= (length address) 16)
+       (every #'zerop (subseq address 0 10))
+       (= 255 (aref address 10) (aref address 11))
+       (subseq address 12)))
+
+(defun address-matches-mask-p (address mask)
+  (destructuring-bind (net . bits) mask
+    (let ((address (if (and (= (length net) 4) (= (length address) 16))
+                       (v4-mapped address)
+                       address)))
+      (and address
+           (= (length address) (length net))
+           (multiple-value-bind (whole rest) (floor bits 8)
+             (and (loop for i below whole always (= (aref address i) (aref net i)))
+                  (or (zerop rest)
+                      (let ((m (logand #xff (ash #xff (- 8 rest)))))
+                        (= (logand m (aref address whole)) (logand m (aref net whole)))))))))))
+
+(defun check-transport-option (key value)
+  "Signal INVALID-ARGUMENT or NOT-SUPPORTED for a bad value of a transport option."
+  (flet ((bad () (zerror 'invalid-argument "Bad value for ~S: ~S" key value))
+         (int-list-p (v) (and (listp v) (every #'integerp v))))
+    (case key
+      ((:sndbuf :rcvbuf) (unless (integerp value) (bad)))
+      (:tos (unless (and (integerp value) (<= 0 value 255)) (bad)))
+      (:bindtodevice
+       (when value
+         (unless (and (stringp value) (plusp (length value))) (bad))
+         (unless (bindtodevice-supported-p)
+           (zerror 'not-supported ":bindtodevice is only supported on Linux and macOS"))))
+      (:tcp-accept-filter
+       (unless (and (listp value) (every #'parse-address-mask value)) (bad)))
+      ((:ipc-filter-uid :ipc-filter-gid :ipc-filter-pid)
+       (unless (int-list-p value) (bad))
+       (when (and value (not (ipc-credentials-supported-p)))
+         (zerror 'not-supported "~S needs peer credentials, unavailable on this OS" key))
+       (when (and value (eq key :ipc-filter-pid) (not (ipc-pid-supported-p)))
+         (zerror 'not-supported ":ipc-filter-pid is only supported on Linux and macOS")))
+      (:reconnect-stop
+       (unless (and (listp value)
+                    (every (lambda (k) (member k '(:conn-refused :handshake-failed :after-disconnect)))
+                           value))
+         (bad))))))
+
+(defun inet-socket-p (raw)
+  (typep raw '(or sb-bsd-sockets:inet-socket sb-bsd-sockets:inet6-socket)))
+
+(defun apply-buffer-and-tos-options (s raw)
+  "Set SO_SNDBUF/SO_RCVBUF (tcp and ipc) and IP_TOS/IPV6_TCLASS (tcp) on RAW, as
+:sndbuf, :rcvbuf and :tos ask.  Failures are ignored, as the OS may clamp or refuse."
+  (let ((fd (sb-bsd-sockets:socket-file-descriptor raw)))
+    (flet ((buffer (key name)
+             (let ((v (opt s key)))
+               (when (and name (integerp v) (>= v 0))
+                 (setsockopt-int fd +sol-socket+ name v)))))
+      (buffer :sndbuf +so-sndbuf+)
+      (buffer :rcvbuf +so-rcvbuf+))
+    (let ((tos (opt s :tos)))
+      (when (and (inet-socket-p raw) (integerp tos) (plusp tos))
+        ;; Like libzmq: IP_TOS (which also covers IPv4-mapped traffic on a dual-stack
+        ;; socket), then IPV6_TCLASS on an IPv6 socket.
+        (when +ip-tos+ (setsockopt-int fd +ipproto-ip+ +ip-tos+ tos))
+        (when (and +ipv6-tclass+ (typep raw 'sb-bsd-sockets:inet6-socket))
+          (setsockopt-int fd +ipproto-ipv6+ +ipv6-tclass+ tos))))))
+
+(defun apply-bindtodevice (s raw)
+  "Bind RAW (a TCP socket not yet bound or connected) to the :bindtodevice interface."
+  (let ((device (opt s :bindtodevice)))
+    (when (and device (inet-socket-p raw))
+      (let ((fd (sb-bsd-sockets:socket-file-descriptor raw)))
+        (cond (+so-bindtodevice+
+               (unless (setsockopt-octets fd +sol-socket+ +so-bindtodevice+
+                                          (concat-octets (to-octets device) (octets 0)))
+                 (zerror 'invalid-argument "Cannot bind to device ~S: ~A"
+                         device (sb-int:strerror (sb-alien:get-errno)))))
+              (+ip-bound-if+
+               (let ((index (sb-alien:alien-funcall
+                             (sb-alien:extern-alien "if_nametoindex"
+                                                    (function sb-alien:unsigned sb-alien:c-string))
+                             device)))
+                 (when (zerop index)
+                   (zerror 'invalid-argument "Unknown network interface ~S" device))
+                 (unless (if (typep raw 'sb-bsd-sockets:inet6-socket)
+                             (setsockopt-int fd +ipproto-ipv6+ +ipv6-bound-if+ index)
+                             (setsockopt-int fd +ipproto-ip+ +ip-bound-if+ index))
+                   (zerror 'invalid-argument "Cannot bind to device ~S: ~A"
+                           device (sb-int:strerror (sb-alien:get-errno))))))
+              (t (zerror 'not-supported ":bindtodevice is not supported on this OS")))))))
+
+(defun ipc-peer-credentials (raw)
+  "The peer of the unix-domain socket RAW: (values uid gid pid), each NIL if unknown."
+  (let ((fd (sb-bsd-sockets:socket-file-descriptor raw)))
+    (declare (ignorable fd))
+    #+linux
+    (let ((cred (getsockopt-octets fd +sol-socket+ +so-peercred+ 12)))
+      ;; struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+      (if (and cred (= (length cred) 12))
+          (values (get-host-order cred 4 4) (get-host-order cred 8 4) (get-host-order cred 0 4))
+          (values nil nil nil)))
+    #+(or darwin freebsd)
+    (sb-alien:with-alien ((uid sb-alien:unsigned-int 0) (gid sb-alien:unsigned-int 0))
+      (if (zerop (sb-alien:alien-funcall
+                  (sb-alien:extern-alien "getpeereid"
+                                         (function sb-alien:int sb-alien:int
+                                                   (* sb-alien:unsigned-int) (* sb-alien:unsigned-int)))
+                  fd (sb-alien:addr uid) (sb-alien:addr gid)))
+          (values uid gid (and +local-peerpid+ (getsockopt-int fd 0 +local-peerpid+)))
+          (values nil nil nil)))
+    #-(or linux darwin freebsd)
+    (values nil nil nil)))
+
+(defun accept-permitted-p (s raw)
+  "Whether the accepted connection RAW passes S's :tcp-accept-filter (TCP) or
+:ipc-filter-uid/-gid/-pid (IPC).  An empty filter lets everything in; otherwise
+the peer must match one entry of any filter that is set, as in libzmq."
+  (if (inet-socket-p raw)
+      (let ((masks (opt s :tcp-accept-filter)))
+        (or (null masks)
+            (let ((peer (ignore-errors (sb-bsd-sockets:socket-peername raw))))
+              (and peer
+                   (some (lambda (m)
+                           (let ((mask (parse-address-mask m)))
+                             (and mask (address-matches-mask-p peer mask))))
+                         masks)))))
+      (let ((uids (opt s :ipc-filter-uid))
+            (gids (opt s :ipc-filter-gid))
+            (pids (opt s :ipc-filter-pid)))
+        (or (not (or uids gids pids))
+            (multiple-value-bind (uid gid pid) (ipc-peer-credentials raw)
+              (or (and uid (member uid uids))
+                  (and gid (member gid gids))
+                  (and pid (member pid pids))))))))
 
 (defun open-raw-connection (s address &optional (stopped-p (constantly nil)))
   "Connect to a parsed :tcp/:ipc address; returns an sb-bsd-sockets socket.  For a
@@ -313,7 +530,12 @@ connection is made through that SOCKS5 proxy."
     (:ipc
      (let ((raw (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
        (handler-case
-           (progn (sb-bsd-sockets:socket-connect raw (second address)) raw)
+           (progn (apply-buffer-and-tos-options s raw)
+                  (sb-bsd-sockets:socket-connect raw (second address))
+                  raw)
+         (sb-bsd-sockets:connection-refused-error (c)
+           (ignore-errors (sb-bsd-sockets:socket-close raw))
+           (error 'connection-refused :message (princ-to-string c)))
          (error (c)
            (ignore-errors (sb-bsd-sockets:socket-close raw))
            (error c)))))))
@@ -489,7 +711,10 @@ both are 0, only when the proxy closes the connection)."
          (multiple-value-bind (addr scope-id) (resolve-host host (opt s :ipv6))
            (setf raw (make-tcp-socket addr))
            (setf (sb-bsd-sockets:sockopt-reuse-address raw) t)
-           (handler-case (tcp-bind raw addr scope-id port endpoint)
+           ;; Set on the listening socket so accepted ones start with them too.
+           (handler-case (progn (apply-buffer-and-tos-options s raw)
+                                (apply-bindtodevice s raw)
+                                (tcp-bind raw addr scope-id port endpoint))
              (error (c)
                (sb-bsd-sockets:socket-close raw)
                (error c)))
@@ -503,6 +728,7 @@ both are 0, only when the proxy closes the connection)."
              name endpoint)
        (when (probe-file ipc-path)
          (ignore-errors (delete-file ipc-path)))
+       (apply-buffer-and-tos-options s raw)
        (handler-case (sb-bsd-sockets:socket-bind raw ipc-path)
          (error (c)
            (sb-bsd-sockets:socket-close raw)
@@ -556,7 +782,7 @@ already open (each costs a reader and a writer thread)."
 
 (defun listener-start-engine (l ctx new)
   (let ((s (listener-socket l)))
-    (if (claim-connection-slot s)
+    (if (and (accept-permitted-p s new) (claim-connection-slot s))
         (let ((started nil))
           ;; Once the engine thread runs, it releases the slot when it ends.
           (unwind-protect (progn (%listener-start-engine l ctx new) (setf started t))
@@ -567,6 +793,7 @@ already open (each costs a reader and a writer thread)."
 
 (defun %listener-start-engine (l ctx new)
   (setf (sb-bsd-sockets:non-blocking-mode new) nil)
+  (apply-buffer-and-tos-options (listener-socket l) new)
   (apply-tcp-options (listener-socket l) new)
   (socket-event (listener-socket l) :accepted (sb-bsd-sockets:socket-file-descriptor new)
                 (endpoint-name l))
@@ -624,9 +851,14 @@ already open (each costs a reader and a writer thread)."
          (ivl (max 1 (or (opt s :reconnect-ivl) 100)))
          (backoff ivl))
     (loop until (session-stopping session)
-          do (let ((raw (handler-case (open-raw-connection s (session-address session)
-                                                           (lambda () (session-stopping session)))
-                          (error (c) (debug-log "connect ~A: ~A" (endpoint-name session) c) nil))))
+          do (let* ((stop-reason nil)   ; why :reconnect-stop may end the session
+                    (raw (handler-case (open-raw-connection s (session-address session)
+                                                            (lambda () (session-stopping session)))
+                           (error (c)
+                             (debug-log "connect ~A: ~A" (endpoint-name session) c)
+                             (when (typep c 'connection-refused)
+                               (setf stop-reason :conn-refused))
+                             nil))))
                (when raw
                  (socket-event s :connected (sb-bsd-sockets:socket-file-descriptor raw)
                                (endpoint-name session))
@@ -639,12 +871,20 @@ already open (each costs a reader and a writer thread)."
                      (setf (session-engine session) e))
                    (if (session-stopping session)
                        (conn-close (engine-conn e))
-                       (when (engine-run e)
-                         (setf backoff ivl)))
+                       (if (engine-run e)
+                           (setf backoff ivl)
+                           (setf stop-reason :handshake-failed)))
                    (with-signaler-locked ((session-sig session))
                      (setf (session-engine session) nil
                            (engine-stopping e) t))))
                (when (eql (opt s :reconnect-ivl) -1)
+                 (return))
+               (when (and stop-reason (member stop-reason (opt s :reconnect-stop))
+                          (not (session-stopping session)))
+                 ;; Give up for good, as libzmq does: the session's pipe goes away
+                 ;; (its unsent messages with it), the endpoint stays registered.
+                 (debug-log "~A: not reconnecting (~(~A~))" (endpoint-name session) stop-reason)
+                 (socket-terminate-pipe s (session-pipe session))
                  (return))
                (unless (session-stopping session)
                  (socket-event s :connect-retried backoff (endpoint-name session))
