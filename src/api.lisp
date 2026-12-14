@@ -167,21 +167,109 @@ on timeout)."
                    (when wakeup (wakeup-close wakeup)))))
         (dolist (s sockets) (remove-watcher (socket-sig s) psig))))))
 
+;;; ZAP over inproc (RFC 27)
+;;;
+;;; Without a Lisp :zap-handler, a socket bound to inproc://zeromq.zap.01 in the
+;;; same context authenticates peers the way libzmq's ZAP handlers do: each
+;;; handshake sends it a request and waits for the reply.
+
+(defparameter +zap-endpoint+ "inproc://zeromq.zap.01")
+
+(defun effective-zap-handler (ctx)
+  "The ZAP handler a handshake on CTX should use: the Lisp hook, else a function
+that asks the handler bound at inproc://zeromq.zap.01, else NIL (accept)."
+  (or (context-zap-handler ctx)
+      (and (sb-thread:with-mutex ((context-mutex ctx))
+             (gethash "zeromq.zap.01" (context-inproc-binds ctx)))
+           (lambda (request) (zap-inproc-request ctx request)))))
+
+(defun zap-address (peer-address)
+  "The peer's IP address without the port, as libzmq puts it in a ZAP request."
+  (let* ((colon (position #\: peer-address :from-end t))
+         (host (if colon (subseq peer-address 0 colon) peer-address)))
+    (string-trim "[]" host)))
+
+(defun zap-inproc-request (ctx request)
+  "Ask the ZAP handler at inproc://zeromq.zap.01; returns (values status user-id metadata)."
+  (let ((id (format nil "~D" (sb-ext:atomic-incf (car (load-time-value (list 0))))))
+        (req (make-socket ctx :req :linger 0 :rcvtimeo 10000 :sndtimeo 10000)))
+    (unwind-protect
+         (handler-case
+             (progn
+               (connect req +zap-endpoint+)
+               (send-multipart req (list* "1.0" id
+                                          (getf request :domain)
+                                          (zap-address (getf request :address))
+                                          (getf request :routing-id)
+                                          (getf request :mechanism)
+                                          (getf request :credentials)))
+               (let ((reply (recv-multipart req)))
+                 (if (and (= (length reply) 6)
+                          (string= "1.0" (octets-to-string (first reply)))
+                          (string= id (octets-to-string (second reply))))
+                     (values (octets-to-string (third reply))
+                             (octets-to-string (fifth reply))
+                             (sixth reply))
+                     (progn (debug-log "malformed ZAP reply ~S" reply)
+                            "500"))))
+           (zmtp-error (c)
+             (debug-log "ZAP request failed: ~A" c)
+             "500"))
+      (close req :linger 0))))
+
 ;;; Proxy
 
-(defun forward-message (from to &optional capture)
-  (let ((frames (recv-multipart from)))
+(defun forward-message (from to capture stats in-key out-key)
+  (let ((frames (recv-multipart from))
+        (bytes 0))
+    (dolist (f frames) (incf bytes (length f)))
     (when capture
       (send-multipart capture frames))
-    (send-multipart to frames)))
+    (send-multipart to frames)
+    (incf (getf (car stats) in-key 0))
+    (incf (getf (cdr stats) in-key 0) bytes)
+    (incf (getf (car stats) out-key 0))
+    (incf (getf (cdr stats) out-key 0) bytes)))
 
-(defun proxy (frontend backend &key capture)
+(defun proxy-statistics (stats)
+  "libzmq's STATISTICS reply: 8 frames of 64-bit host-order (little-endian here)
+counts: frontend messages in, bytes in, messages out, bytes out, then the same
+for the backend."
+  (loop for key in '(:frontend-in :frontend-out :backend-in :backend-out)
+        nconc (loop for n in (list (getf (car stats) key 0) (getf (cdr stats) key 0))
+                    collect (let ((v (make-octets 8)))
+                              (dotimes (i 8 v) (setf (aref v i) (ldb (byte 8 (* 8 i)) n)))))))
+
+(defun proxy (frontend backend &key capture control)
   "Shuttle messages between FRONTEND and BACKEND until the context is terminated
-(TERMINATED is signalled) or a socket is closed.  CAPTURE, if given, receives a copy."
-  (handler-case
-      (loop
-        (dolist (ready (poll (list (cons frontend '(:pollin)) (cons backend '(:pollin)))))
-          (if (eq (car ready) frontend)
-              (forward-message frontend backend capture)
-              (forward-message backend frontend capture))))
-    ((or terminated socket-closed) () nil)))
+(TERMINATED is signalled), a socket is closed, or CONTROL says TERMINATE.
+CAPTURE, if given, receives a copy of every message.  CONTROL, if given, makes
+the proxy steerable (zmq_proxy_steerable): messages \"PAUSE\", \"RESUME\",
+\"TERMINATE\" and \"STATISTICS\" on it; STATISTICS is answered on CONTROL (so it
+can be a REP) with 8 frames of 64-bit little-endian counts.  Returns :terminated
+when stopped through CONTROL, else NIL."
+  ;; STATS is (messages . bytes), each a plist keyed :frontend-in, :frontend-out,
+  ;; :backend-in and :backend-out.
+  (let ((stats (cons (list) (list)))
+        (paused nil))
+    (handler-case
+        (loop
+          (let ((items (append (unless paused
+                                 (list (cons frontend '(:pollin)) (cons backend '(:pollin))))
+                               (and control (list (cons control '(:pollin)))))))
+            (dolist (ready (poll items))
+              (let ((s (car ready)))
+                (cond ((eq s control)
+                       (let ((command (octets-to-string (first (recv-multipart control)))))
+                         (cond ((string= command "PAUSE") (setf paused t))
+                               ((string= command "RESUME") (setf paused nil))
+                               ((string= command "TERMINATE") (return-from proxy :terminated))
+                               ((string= command "STATISTICS")
+                                (send-multipart control (proxy-statistics stats)))
+                               (t (debug-log "proxy: unknown control command ~S" command)))))
+                      (paused)
+                      ((eq s frontend)
+                       (forward-message frontend backend capture stats :frontend-in :backend-out))
+                      (t
+                       (forward-message backend frontend capture stats :backend-in :frontend-out)))))))
+      ((or terminated socket-closed) () nil))))

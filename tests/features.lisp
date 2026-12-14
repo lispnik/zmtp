@@ -652,3 +652,165 @@ hello")))
                (is (equal (list (cons w '(:pollout))) (poll (list (cons w '(:pollout))) :timeout 0)))))
         (sb-unix:unix-close r)
         (sb-unix:unix-close w)))))
+
+;;; ROUTER_HANDOVER, REQ_CORRELATE / REQ_RELAXED, XPUB_NODROP
+
+(test router-handover
+  (with-ctx ()
+    (let* ((router (sock :router :router-handover t)) (ep (bind-fresh router :tcp))
+           ;; A does not reconnect, so once handed over it stays gone.
+           (a (sock :dealer :routing-id "peer" :reconnect-ivl -1))
+           (b (sock :dealer :routing-id "peer")))
+      (connect a ep)
+      (send a "from-a")
+      (destructuring-bind (id data) (recv-multipart router)
+        (is (equalp (str "peer") id))
+        (is (equalp (str "from-a") data)))
+      (connect b ep)
+      (send b "from-b")
+      (destructuring-bind (id data) (recv-multipart router)
+        (is (equalp (str "peer") id) "the newcomer takes the routing id")
+        (is (equalp (str "from-b") data)))
+      (send-multipart router (list "peer" "to-peer"))
+      (is (string= "to-peer" (recv-string b)))
+      (signals zmtp:again (progn (settle) (recv a :dontwait t)))))
+  ;; Without it, the second peer with a taken id is refused.
+  (with-ctx ()
+    (let* ((router (sock :router)) (ep (bind-fresh router :tcp))
+           (a (sock :dealer :routing-id "peer")) (b (sock :dealer :routing-id "peer")))
+      (connect a ep)
+      (send a "from-a")
+      (recv-multipart router)
+      (connect b ep)
+      (send b "from-b")
+      (signals zmtp:again (progn (settle) (recv router :dontwait t))))))
+
+(test req-correlate-and-relaxed
+  (with-ctx ()
+    (let* ((router (sock :router)) (ep (bind-fresh router :tcp))
+           (req (sock :req :req-correlate t :req-relaxed t)))
+      (connect req ep)
+      (send req "q1")
+      (destructuring-bind (id1 rid1 empty1 body1) (recv-multipart router)
+        (is (= 4 (length rid1)) "requests carry a 4-octet request id")
+        (is (zerop (length empty1)))
+        (is (equalp (str "q1") body1))
+        ;; Relaxed: a new request without waiting for the first reply.
+        (send req "q2")
+        (destructuring-bind (id2 rid2 empty2 body2) (recv-multipart router)
+          (declare (ignore empty2))
+          (is (equalp (str "q2") body2))
+          (is (not (equalp rid1 rid2)))
+          ;; The stale reply to q1 is discarded; the reply to q2 is delivered.
+          (send-multipart router (list id1 rid1 "" "r1"))
+          (send-multipart router (list id2 rid2 "" "r2"))
+          (is (string= "r2" (recv-string req)))))))
+  ;; Strict (default): a second send before the reply is an FSM error.
+  (with-ctx ()
+    (let* ((rep (sock :rep)) (ep (bind-fresh rep :inproc)) (req (sock :req)))
+      (connect req ep)
+      (send req "q")
+      (signals zmtp:fsm-error (send req "again"))))
+  ;; Correlated requests also work against a plain REP, which echoes the id.
+  (with-ctx ()
+    (let* ((rep (sock :rep)) (ep (bind-fresh rep :tcp)) (req (sock :req :req-correlate t)))
+      (connect req ep)
+      (send req "ping")
+      (is (string= "ping" (recv-string rep)))
+      (send rep "pong")
+      (is (string= "pong" (recv-string req))))))
+
+(test xpub-nodrop-applies-back-pressure
+  (flet ((sends-before-again (nodrop)
+           (with-ctx ()
+             (let* ((pub (sock :xpub :sndhwm 2 :xpub-nodrop nodrop)) (ep (bind-fresh pub :inproc))
+                    (sub (sock :sub :rcvhwm 2 :subscribe "")))
+               (connect sub ep)
+               (recv pub)                 ; the subscription has arrived
+               (loop for i from 0 below 50
+                     do (handler-case (send pub "m" :dontwait t)
+                          (zmtp:again () (return i)))
+                     finally (return :never))))))
+    (is (eql 4 (sends-before-again t)) "inproc HWM is 2 + 2: then AGAIN")
+    (is (eq :never (sends-before-again nil)) "without it, excess messages are dropped")))
+
+;;; ZAP over inproc://zeromq.zap.01
+
+(defun run-zap-handler (ctx requests)
+  "Serve ZAP on inproc://zeromq.zap.01: accept admin/secret.  Pushes each request onto
+the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
+  (let ((rep (make-socket ctx :rep :linger 0)))
+    (bind rep "inproc://zeromq.zap.01")
+    (sb-thread:make-thread
+     (lambda ()
+       (handler-case
+           (loop
+             (let* ((frames (recv-multipart rep))
+                    (strings (mapcar #'zmtp::octets-to-string (subseq frames 0 6))))
+               (push frames (car requests))
+               (destructuring-bind (version id domain address identity mechanism) strings
+                 (declare (ignore domain address identity))
+                 (let ((ok (and (string= mechanism "PLAIN")
+                                (string= "admin" (zmtp::octets-to-string (nth 6 frames)))
+                                (string= "secret" (zmtp::octets-to-string (nth 7 frames))))))
+                   (send-multipart rep (list version id (if ok "200" "400") (if ok "OK" "No")
+                                             (if ok "admin" "")
+                                             (if ok (zmtp::encode-metadata '(("Dept" . "ops")))
+                                                 (zmtp::make-octets 0))))))))
+         (zmtp:zmtp-error () nil)))
+     :name "zap handler")))
+
+(test zap-over-inproc
+  (let* ((*ctx* (make-context)) (requests (list '())))
+    (unwind-protect
+         (progn
+           (run-zap-handler *ctx* requests)
+           (let* ((server (sock :pull :plain-server t :zap-domain "global"))
+                  (ep (bind-fresh server :tcp))
+                  (good (sock :push :plain-username "admin" :plain-password "secret"))
+                  (bad (sock :push :plain-username "admin" :plain-password "wrong")))
+             (connect good ep)
+             (send good "hello")
+             (is (string= "hello" (recv-string server)))
+             (is (string= "admin" (zmtp:message-property server "User-Id")))
+             (is (string= "ops" (zmtp:message-property server "Dept")))
+             (let ((request (mapcar #'zmtp::octets-to-string (first (car requests)))))
+               (is (equal '("1.0") (subseq request 0 1)))
+               (is (equal '("global" "127.0.0.1") (subseq request 2 4)) "domain, then IP without port")
+               (is (equal '("PLAIN" "admin" "secret") (subseq request 5 8))))
+             (connect bad ep)
+             (send bad "intruder")
+             (signals zmtp:again (progn (sleep 0.5) (recv server :dontwait t)))))
+      (context-term *ctx* :timeout 3000))))
+
+;;; Steerable proxy
+
+(test steerable-proxy
+  (with-ctx ()
+    (let* ((front (sock :pull)) (front-ep (bind-fresh front :inproc))
+           (back (sock :push)) (back-ep (bind-fresh back :inproc))
+           (control (sock :pair)) (control-ep (bind-fresh control :inproc))
+           (producer (sock :push)) (consumer (sock :pull)) (steer (sock :pair))
+           (result :running))
+      (connect producer front-ep)
+      (connect consumer back-ep)
+      (connect steer control-ep)
+      (let ((thread (sb-thread:make-thread
+                     (lambda () (setf result (proxy front back :control control)))
+                     :name "proxy")))
+        (send producer "one")
+        (is (string= "one" (recv-string consumer)))
+        (send steer "PAUSE")
+        (settle)
+        (send producer "two")
+        (signals zmtp:again (progn (settle) (recv consumer :dontwait t)) "paused")
+        (send steer "RESUME")
+        (is (string= "two" (recv-string consumer)) "resumed")
+        (send steer "STATISTICS")
+        (let ((counts (mapcar (lambda (f) (loop for i below 8 sum (ash (aref f i) (* 8 i))))
+                              (recv-multipart steer))))
+          (is (equal '(2 6 0 0 0 0 2 6) counts)
+              "frontend: 2 in (6 octets), backend: 2 out"))
+        (send steer "TERMINATE")
+        (sb-thread:join-thread thread :timeout 3)
+        (is (eq :terminated result))))))

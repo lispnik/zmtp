@@ -37,6 +37,7 @@
     :zap-domain ""
     :immediate nil :conflate nil :ipv6 nil :connect-timeout 0 :stream-notify t
     :max-connections 1024
+    :router-handover nil :req-correlate nil :req-relaxed nil :xpub-nodrop nil
     ;; Unlike libzmq (which leaves keepalive to the OS, normally off), TCP keepalive
     ;; is on, so a peer that vanishes without closing (power loss, pulled cable) is
     ;; dropped after about 2 minutes instead of holding its threads and fds forever.
@@ -213,12 +214,19 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
 (defun socket-terminate-pipe (s pipe)
   "PIPE will carry no more traffic; it is removed once its inbound queue is drained."
   (with-socket-lock (s)
+    (%terminate-pipe s pipe)))
+
+(defun %terminate-pipe (s pipe)
+  "SOCKET-TERMINATE-PIPE with S's lock already held."
+  (progn
     (unless (pipe-terminated pipe)
       (setf (pipe-terminated pipe) t)
       (when (pipe-connected pipe)
         (setf (pipe-connected pipe) nil)
         (xpipe-lost s pipe))
       (mqueue-clear (pipe-out pipe))
+      ;; Wake whoever serves the far end (an engine's writer stops on seeing this).
+      (notify (mqueue-reader-signal (pipe-out pipe)))
       (when (member pipe (socket-pipes s))
         (if (mqueue-empty-p (pipe-in pipe))
             (%remove-pipe s pipe)

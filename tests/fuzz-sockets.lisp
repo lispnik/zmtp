@@ -843,7 +843,15 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
                 do (zmtp::with-socket-lock (pub)
                      (zmtp::process-subscriptions pub)
                      (let ((node (zmtp::subs-node (zmtp::pub-mtrie pub) (nth k syncs))))
-                       (setf ok (and node (zmtp::subs-pipes node) t))))
+                       ;; A (re)connect replays the whole set in trie order,
+                       ;; so the sync topic need not arrive last: also wait
+                       ;; for every topic this subscriber holds.
+                       (setf ok (and node (zmtp::subs-pipes node)
+                                     (every (lambda (tp)
+                                              (let ((n (zmtp::subs-node (zmtp::pub-mtrie pub) tp)))
+                                                (and n (zmtp::subs-pipes n))))
+                                            (model-topics (nth k models)))
+                                     t))))
                    (unless ok (sleep 0.005)))
           (scheck ok "SUB ~D's sync subscription never reached the publisher (5s); ops ~S" k (reverse ops))))
       ;; XPUB: replaying the subscription events it saw gives the union of all topics.

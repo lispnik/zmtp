@@ -72,7 +72,7 @@ CURVE, with a ZAP hook on the server's context:
 | `subscribe`, `unsubscribe` | SUB/XSUB |
 | `socket-option s key`, `(setf socket-option)` | see below |
 | `poll items &key timeout` | items: `((socket :pollin :pollout) (fd :pollin :pollout :pollerr) ...)`; an integer is a raw file descriptor |
-| `proxy frontend backend &key capture` | runs until context termination |
+| `proxy frontend backend &key capture control` | runs until context termination, or until `TERMINATE` arrives on `control` (returns `:terminated`); see below |
 | `socket-monitor s endpoint &key events`, `recv-event monitor` → `(values event value endpoint)` | connection events on an `inproc://` endpoint; see below |
 | `curve-keypair`, `curve-public`, `z85-encode`, `z85-decode` | |
 
@@ -84,7 +84,8 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
 :curve-serverkey` (Z85 strings or 32 octets), `:zap-domain`, `:immediate`, `:conflate`,
 `:ipv6`, `:connect-timeout` (0 = until the OS gives up), `:tcp-keepalive
 :tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl` (-1 = OS default),
-`:max-connections`, `:stream-notify` (T); read-only `:type :last-endpoint :rcvmore :events
+`:max-connections`, `:stream-notify` (T), `:router-handover`, `:req-correlate`,
+`:req-relaxed`, `:xpub-nodrop`; read-only `:type :last-endpoint :rcvmore :events
 :fd`.
 
 Two defaults differ from libzmq, because each connection here costs a reader and a writer
@@ -129,6 +130,30 @@ thread:
   changed, for use in an external event loop (e.g. `sb-sys:add-fd-handler`). As with
   libzmq's `ZMQ_FD` it is edge-triggered: on readiness, read `:events` (which re-arms
   it) and handle everything the socket has before waiting again. Do not read from it.
+- `:router-handover` — a ROUTER peer connecting with a routing id that is already in
+  use takes it over; the old connection is closed (libzmq's `ZMQ_ROUTER_HANDOVER`).
+  Without it the newcomer gets a generated id.
+- `:req-relaxed` — a REQ socket may send a new request without waiting for the reply
+  to the last one; the earlier reply, if it ever comes, is discarded. `:req-correlate`
+  prefixes each request with a 4-byte request id and accepts only the reply carrying
+  the current one. libzmq uses the two together, and so should you.
+- `:xpub-nodrop` — a PUB/XPUB socket whose matching subscriber is at its HWM does not
+  drop the message: `send` waits (honouring `:sndtimeo`), or signals `again` with
+  `:dontwait`. Nothing is sent to any subscriber until every one has room.
+
+ZAP: the `:zap-handler` hook given to `make-context` is used when set. Otherwise, if a
+socket in the context is bound to `inproc://zeromq.zap.01`, authentication requests go
+to it using the ZAP protocol (RFC 27), as in libzmq; a REP or ROUTER handler there gets
+`["1.0", request-id, domain, address, identity, mechanism, credentials...]` and replies
+`["1.0", request-id, status-code, status-text, user-id, metadata]`. Requests time out
+after 10 s, and a handler that fails or answers malformed replies counts as `"500"`.
+With neither, every peer is accepted. As in libzmq, a NULL-mechanism socket consults ZAP
+only when its `:zap-domain` is set.
+
+`proxy` with a `control` socket (usually a PAIR or SUB) is steerable: the commands
+`PAUSE`, `RESUME`, `TERMINATE` and `STATISTICS` are honoured. `STATISTICS` replies on
+`control` with eight 8-byte little-endian counters: messages and bytes received by the
+frontend, sent by the frontend, received by the backend, sent by the backend.
 
 Monitor events:
 
@@ -282,8 +307,6 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
   constants this library knows: Linux, macOS and FreeBSD. Elsewhere connects block,
   scopes are rejected and only `:tcp-keepalive` itself takes effect.
 - Peers must speak ZMTP 3.x. ZMTP 1.0/2.0 (libzmq < 3.2) is not supported.
-- ZAP is an in-process Lisp hook (`:zap-handler`). The `inproc://zeromq.zap.01` REQ/REP
-  protocol is not implemented.
 - Not implemented: draft socket types (CLIENT/SERVER, RADIO/DISH, …).
 - `:connect-delayed`, `:bind-failed` and `:close-failed` monitor events are never emitted
   (a failed bind signals a condition instead).

@@ -339,19 +339,24 @@ depth of the trie (the length of a topic) does not matter."
 
 (defclass req-socket (socket)
   ((state :initform :send)
-   (reply-pipe :initform nil)))
+   (reply-pipe :initform nil)
+   (request-id :initform (random #xFFFFFFFF))))  ; :req-correlate: id of the current request
 
 (defmethod xsend ((s req-socket) msg)
-  (with-slots (state reply-pipe) s
-    (unless (eq state :send)
+  (with-slots (state reply-pipe request-id) s
+    ;; :req-relaxed allows a new request before the reply to the last one; that
+    ;; reply is then discarded (reliably so with :req-correlate).
+    (unless (or (eq state :send) (opt s :req-relaxed))
       (zerror 'fsm-error "REQ socket must receive the reply before sending again"))
-    (let ((p (lb-send s (cons +empty-frame+ msg))))
+    (let* ((correlate (opt s :req-correlate))
+           (id (and correlate (put-u32be (make-octets 4) 0 (setf request-id (logand (1+ request-id) #xFFFFFFFF)))))
+           (p (lb-send s (if correlate (list* id +empty-frame+ msg) (cons +empty-frame+ msg)))))
       (when p
         (setf reply-pipe p state :recv)
         t))))
 
 (defmethod xrecv ((s req-socket))
-  (with-slots (state reply-pipe) s
+  (with-slots (state reply-pipe request-id) s
     (unless (eq state :recv)
       (zerror 'fsm-error "REQ socket must send a request before receiving"))
     ;; Replies from peers other than the one we asked are discarded.
@@ -359,20 +364,29 @@ depth of the trie (the length of a topic) does not matter."
       (unless (eq p reply-pipe)
         (loop while (nth-value 1 (mqueue-pop (pipe-in p))))))
     (reap-pipes s)
-    (loop
-      (multiple-value-bind (msg found) (if reply-pipe (mqueue-pop (pipe-in reply-pipe)) (values nil nil))
-        (unless found (return nil))
-        (when (and (rest msg) (zerop (length (first msg))))
-          (setf (socket-last-recv-pipe s) reply-pipe
-                state :send reply-pipe nil)
-          (return (rest msg)))))))
+    (let ((correlate (opt s :req-correlate)))
+      (loop
+        (multiple-value-bind (msg found) (if reply-pipe (mqueue-pop (pipe-in reply-pipe)) (values nil nil))
+          (unless found (return nil))
+          (let ((body (if correlate
+                          ;; [request-id, "", body...] with the current request's id
+                          (and (cddr msg)
+                               (= (length (first msg)) 4)
+                               (= (u32be (first msg) 0) request-id)
+                               (zerop (length (second msg)))
+                               (cddr msg))
+                          (and (rest msg) (zerop (length (first msg))) (rest msg)))))
+            (when body
+              (setf (socket-last-recv-pipe s) reply-pipe
+                    state :send reply-pipe nil)
+              (return body))))))))
 
 (defmethod xhas-in ((s req-socket))
   (with-slots (state reply-pipe) s
     (and (eq state :recv) reply-pipe (pipe-readable-p reply-pipe))))
 
 (defmethod xhas-out ((s req-socket))
-  (and (eq (slot-value s 'state) :send) (any-writable-p s)))
+  (and (or (eq (slot-value s 'state) :send) (opt s :req-relaxed)) (any-writable-p s)))
 
 ;;; REP
 
@@ -422,18 +436,25 @@ depth of the trie (the length of a topic) does not matter."
                   (pipe-routing-id p) (octets= (pipe-routing-id p) id)))
            (socket-pipes s)))
 
+(defun generate-routing-id (s)
+  (with-slots (next-id) s
+    (prog1 (put-u32be (make-octets 5) 1 next-id)
+      (setf next-id (logand (1+ next-id) #xFFFFFFFF)))))
+
 (defmethod xpipe-ready ((s router-socket) pipe)
   (let ((id (metadata-get (pipe-peer-metadata pipe) "Identity")))
     (cond ((and id (plusp (length id)))
            (let ((existing (find-routable-pipe s id)))
              (when (and existing (not (eq existing pipe)))
-               (return-from xpipe-ready nil)))
+               (unless (opt s :router-handover)
+                 (return-from xpipe-ready nil))
+               ;; ROUTER_HANDOVER: the newcomer takes the id; the old connection
+               ;; gets a throwaway one and is closed.
+               (setf (pipe-routing-id existing) (generate-routing-id s))
+               (%terminate-pipe s existing)))
            (setf (pipe-routing-id pipe) id))
           (t
-           (with-slots (next-id) s
-             (setf (pipe-routing-id pipe)
-                   (put-u32be (make-octets 5) 1 next-id)
-                   next-id (logand (1+ next-id) #xFFFFFFFF)))))
+           (setf (pipe-routing-id pipe) (generate-routing-id s))))
     t))
 
 (defmethod xrecv ((s router-socket))
@@ -569,10 +590,25 @@ Returns T if the pipe's set changed."
 (defmethod xpipe-lost ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
 (defmethod xdetach ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
 
+(defun next-send-mark (s)
+  (setf (slot-value s 'send-mark)
+        (logand (1+ (slot-value s 'send-mark)) most-positive-fixnum)))
+
 (defmethod xsend ((s pub-socket) msg)
   (process-subscriptions s)
-  (let ((mark (setf (slot-value s 'send-mark)
-                    (logand (1+ (slot-value s 'send-mark)) most-positive-fixnum))))
+  ;; :xpub-nodrop: rather than drop for a subscriber at its HWM, send nothing and
+  ;; report back-pressure (NIL: the caller waits, or AGAIN with DONTWAIT).
+  (when (opt s :xpub-nodrop)
+    (let ((mark (next-send-mark s)) (blocked nil))
+      (mtrie-map-matches (lambda (p)
+                           (when (and (/= (pipe-match-mark p) mark)
+                                      (pipe-connected p) (not (pipe-terminated p)))
+                             (setf (pipe-match-mark p) mark)
+                             (when (mqueue-full-p (pipe-out p)) (setf blocked t))))
+                         (pub-mtrie s) (first msg))
+      (when blocked
+        (return-from xsend nil))))
+  (let ((mark (next-send-mark s)))
     (mtrie-map-matches (lambda (p)
                          (when (and (/= (pipe-match-mark p) mark)
                                     (pipe-connected p) (not (pipe-terminated p)))

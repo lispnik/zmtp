@@ -100,7 +100,7 @@
          (m (make-mechanism (lambda (k) (opt s k))
                             :socket-type (socket-type s)
                             :routing-id (opt s :routing-id)
-                            :zap-handler (context-zap-handler (socket-context s))
+                            :zap-handler (effective-zap-handler (socket-context s))
                             :peer-address (conn-peer-address conn))))
     (setf (engine-mechanism e) m)
     (unless (with-socket-lock (s) (xaccepts-peer-p s (engine-pipe e)))
@@ -318,6 +318,10 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
 
 (defun engine-next-work (e)
   (cond ((engine-stopping e) :stop)
+        ;; The socket dropped this accepted connection's pipe (e.g. a ROUTER
+        ;; handing its routing id over to a newer connection): close it.  A
+        ;; session's pipe outlives its connections and is handled by the session.
+        ((and (null (engine-session e)) (pipe-terminated (engine-pipe e))) :stop)
         ((engine-control e) (list :command (pop (engine-control e))))
         (t (let ((pipe (engine-pipe e)))
              ;; Count before popping so a lingering CLOSE never sees an empty
