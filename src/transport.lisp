@@ -512,11 +512,13 @@ already open (each costs a reader and a writer thread)."
     (when (session-pipe session)
       (socket-terminate-pipe (session-socket session) (session-pipe session)))))
 
-(defun connect-endpoint (s endpoint address)
+(defun connect-endpoint (s endpoint address &key routing-id)
+  "ROUTING-ID is the :connect-routing-id for this connection (kept across reconnects)."
   (let* ((session (make-instance 'session :socket s :name endpoint :address address))
          (pipe (socket-make-pipe s (session-sig session) :immediate t)))
     (setf (pipe-owner pipe) session
           (pipe-endpoint pipe) endpoint
+          (pipe-connect-routing-id pipe) routing-id
           (session-pipe session) pipe)
     (unless (socket-attach-pipe s pipe)
       (zerror 'not-supported "~A socket cannot accept another peer" (socket-type s)))
@@ -617,12 +619,12 @@ already open (each costs a reader and a writer thread)."
     (setf (socket-last-endpoint s) endpoint)
     endpoint))
 
-(defun inproc-connect (s endpoint name)
+(defun inproc-connect (s endpoint name &key routing-id)
   (let* ((ctx (socket-context s))
          (conflate (socket-conflate-p s))
          (q-out (make-mqueue :hwm (opt s :sndhwm) :writer-signal (socket-sig s) :conflate conflate))
          (q-in (make-mqueue :hwm (opt s :rcvhwm) :reader-signal (socket-sig s) :conflate conflate))
-         (cpipe (make-pipe :in q-in :out q-out :endpoint endpoint))
+         (cpipe (make-pipe :in q-in :out q-out :endpoint endpoint :connect-routing-id routing-id))
          (link (make-instance 'inproc-link :name name :connecter s :cpipe cpipe))
          binder)
     (setf (pipe-owner cpipe) link)

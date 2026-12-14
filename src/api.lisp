@@ -24,10 +24,20 @@ Returns the resolved endpoint (also available as the :last-endpoint option)."
   "Connect S to ENDPOINT.  Returns immediately; the connection is made (and remade)
 in the background and messages queue meanwhile."
   (with-socket-lock (s) (check-socket s))
-  (let ((address (parse-endpoint endpoint)))
-    (ecase (stream-transport-check s address)
-      ((:tcp :ipc) (connect-endpoint s endpoint address))
-      (:inproc (inproc-connect s endpoint (second address))))))
+  (let* ((address (parse-endpoint endpoint))
+         (transport (stream-transport-check s address))
+         (routing-id (with-socket-lock (s) (take-connect-routing-id s)))
+         (done nil))
+    (unwind-protect
+         (prog1 (ecase transport
+                  ((:tcp :ipc) (connect-endpoint s endpoint address :routing-id routing-id))
+                  (:inproc (inproc-connect s endpoint (second address) :routing-id routing-id)))
+           (setf done t))
+      ;; A connect that failed leaves :connect-routing-id for the next one.
+      (when (and routing-id (not done))
+        (with-socket-lock (s)
+          (unless (nth-value 1 (gethash :connect-routing-id (socket-options s)))
+            (setf (gethash :connect-routing-id (socket-options s)) routing-id)))))))
 
 (defun take-endpoints (s predicate)
   (with-socket-lock (s)
