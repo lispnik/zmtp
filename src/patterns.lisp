@@ -34,7 +34,8 @@
               for p = (car cell)
               do (multiple-value-bind (msg found) (mqueue-pop (pipe-in p))
                    (cond (found
-                          (setf (socket-in-cursor s) (mod (+ start i 1) n))
+                          (setf (socket-in-cursor s) (mod (+ start i 1) n)
+                                (socket-last-recv-pipe s) p)
                           (return (values msg p)))
                          ((pipe-terminated p) (setf dead t)))))
       (when dead (reap-pipes s)))))
@@ -362,7 +363,8 @@ depth of the trie (the length of a topic) does not matter."
       (multiple-value-bind (msg found) (if reply-pipe (mqueue-pop (pipe-in reply-pipe)) (values nil nil))
         (unless found (return nil))
         (when (and (rest msg) (zerop (length (first msg))))
-          (setf state :send reply-pipe nil)
+          (setf (socket-last-recv-pipe s) reply-pipe
+                state :send reply-pipe nil)
           (return (rest msg)))))))
 
 (defmethod xhas-in ((s req-socket))
@@ -455,6 +457,33 @@ depth of the trie (the length of a topic) does not matter."
 
 (defmethod xhas-in ((s router-socket)) (any-readable-p s))
 (defmethod xhas-out ((s router-socket)) t)
+
+;;; STREAM
+;;;
+;;; Raw TCP/IPC connections to peers that do not speak ZMTP (see the raw engine
+;;; in engine.lisp).  Messages are [routing-id, data]: received data arrives in
+;;; whatever chunks the kernel delivers, a connection opening or closing arrives
+;;; as [routing-id, ""] (with :stream-notify, the default), and sending
+;;; [routing-id, ""] closes that connection.  Routing ids are generated as on a
+;;; ROUTER, and a reconnecting connect-side peer gets a new one.
+
+(defclass stream-socket (router-socket) ())
+
+(defmethod xrecv ((s stream-socket))
+  (multiple-value-bind (msg p) (fq-recv s)
+    (when msg
+      (if (rest msg)
+          (list (second msg) +empty-frame+)          ; notification (empty-frame id)
+          (list (or (pipe-routing-id p) +empty-frame+) (first msg))))))
+
+(defmethod xsend ((s stream-socket) msg)
+  (let ((id (first msg)) (body (rest msg)))
+    (when (null body)
+      (zerror 'invalid-argument "STREAM messages are [routing-id, data]"))
+    (let ((p (find-routable-pipe s id)))
+      (unless p
+        (zerror 'host-unreachable "No STREAM connection with routing id ~S" id))
+      (mqueue-push (pipe-out p) (list (apply #'concat-octets body))))))
 
 ;;; PUB / XPUB
 
@@ -647,7 +676,7 @@ Returns T if the pipe's set changed."
 
 (defmethod socket-class-for-type (type)
   (ecase type
-    (:pair 'pair-socket) (:push 'push-socket) (:pull 'pull-socket)
+    (:pair 'pair-socket) (:push 'push-socket) (:pull 'pull-socket) (:stream 'stream-socket)
     (:dealer 'dealer-socket) (:req 'req-socket) (:rep 'rep-socket)
     (:router 'router-socket) (:pub 'pub-socket) (:xpub 'xpub-socket)
     (:sub 'sub-socket) (:xsub 'xsub-socket)))

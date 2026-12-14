@@ -63,14 +63,15 @@ CURVE, with a ZAP hook on the server's context:
 | Function | Notes |
 |---|---|
 | `make-context &key zap-handler`, `context-term`, `with-context` | `context-term` wakes blocked calls (`terminated`), closes sockets, joins threads |
-| `make-socket ctx type &rest options`, `close s &key linger`, `with-socket` | types: `:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull` |
+| `make-socket ctx type &rest options`, `close s &key linger`, `with-socket` | types: `:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull :stream` |
 | `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `tcp://[::1]:port`, `tcp://[fe80::1%en0]:port`, `ipc:///path`, `inproc://name` |
 | `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background, trying each address of a host name in turn |
 | `send s data &key more dontwait`, `recv s &key dontwait` → `(values octets more-p)` | data: octet vector, string (UTF-8) or NIL |
 | `send-multipart`, `recv-multipart`, `recv-string` | |
+| `message-property s name` → string or NIL, `message-metadata s` → alist | properties of the message last received on `s` (like `zmq_msg_gets`); see below |
 | `subscribe`, `unsubscribe` | SUB/XSUB |
 | `socket-option s key`, `(setf socket-option)` | see below |
-| `poll items &key timeout` | items: `((socket :pollin :pollout) ...)` |
+| `poll items &key timeout` | items: `((socket :pollin :pollout) (fd :pollin :pollout :pollerr) ...)`; an integer is a raw file descriptor |
 | `proxy frontend backend &key capture` | runs until context termination |
 | `socket-monitor s endpoint &key events`, `recv-event monitor` → `(values event value endpoint)` | connection events on an `inproc://` endpoint; see below |
 | `curve-keypair`, `curve-public`, `z85-encode`, `z85-decode` | |
@@ -82,8 +83,9 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
 :plain-username :plain-password`, `:curve-server :curve-publickey :curve-secretkey
 :curve-serverkey` (Z85 strings or 32 octets), `:zap-domain`, `:immediate`, `:conflate`,
 `:ipv6`, `:connect-timeout` (0 = until the OS gives up), `:tcp-keepalive
-:tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl` (-1 = OS default), and
-`:max-connections`; read-only `:type :last-endpoint :rcvmore :events`.
+:tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl` (-1 = OS default),
+`:max-connections`, `:stream-notify` (T); read-only `:type :last-endpoint :rcvmore :events
+:fd`.
 
 Two defaults differ from libzmq, because each connection here costs a reader and a writer
 thread:
@@ -110,6 +112,23 @@ thread:
   host names use their IPv4 address. Either way a name with addresses of only one family
   resolves to that family (libzmq instead fails on IPv6-only names without `ZMQ_IPV6`).
   Bracketed IPv6 literals work with or without it.
+
+- `:stream` — a raw TCP or IPC socket for peers that do not speak ZMTP (an HTTP
+  client, a line protocol). Messages are `[routing-id, data]`: received data arrives in
+  whatever chunks the kernel delivers, a connection opening or closing arrives as
+  `[routing-id, ""]` (unless `:stream-notify` is NIL), and sending `[routing-id, ""]`
+  closes that connection. As in libzmq, a peer that shuts down its sending side ends
+  the connection, and sending to an unknown routing id signals `host-unreachable`. No
+  security mechanism applies, and inproc is not supported.
+- `message-property` / `message-metadata` — the properties of the connection the last
+  received message came from: the peer's handshake metadata (`Socket-Type`, `Identity`),
+  `Peer-Address`, `User-Id` (from a ZAP handler) and any metadata the ZAP handler
+  returned as its third value (an alist of `(name . value)`, or octets in the ZMTP
+  metadata encoding). Names are case-insensitive.
+- `:fd` — a file descriptor that becomes readable whenever the socket's state may have
+  changed, for use in an external event loop (e.g. `sb-sys:add-fd-handler`). As with
+  libzmq's `ZMQ_FD` it is edge-triggered: on readiness, read `:events` (which re-arms
+  it) and handle everything the socket has before waiting again. Do not read from it.
 
 Monitor events:
 

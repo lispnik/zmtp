@@ -488,3 +488,167 @@
       (close (first pushers))
       (is (string= "2" (recv-string pull)))
       (is (wait-until (lambda () (= 2 (zmtp::socket-accepted-count pull))))))))
+
+;;; STREAM sockets
+
+(defun raw-tcp-client (endpoint)
+  "A plain TCP connection to ENDPOINT (tcp://127.0.0.1:port); returns (values stream raw)."
+  (let* ((port (parse-integer endpoint :start (1+ (position #\: endpoint :from-end t))))
+         (raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (sb-bsd-sockets:socket-connect raw #(127 0 0 1) port)
+    (values (sb-bsd-sockets:socket-make-stream raw :input t :output t
+                                                   :element-type '(unsigned-byte 8))
+            raw)))
+
+(defun read-all-octets (stream)
+  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+    (loop for b = (read-byte stream nil) while b do (vector-push-extend b out))
+    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+
+(defun recv-stream-data (s id want)
+  "Receive [ID, chunk] messages on STREAM socket S until WANT octets have arrived."
+  (let ((got (make-octets 0)))
+    (loop while (< (length got) want)
+          do (destructuring-bind (rid data) (recv-multipart s)
+               (is (equalp id rid))
+               (setf got (zmtp::concat-octets got data))))
+    got))
+
+(defun make-octets (n) (zmtp::make-octets n))
+
+(test stream-socket-serves-raw-tcp
+  ;; A minimal HTTP exchange with a client that knows nothing of ZMTP.
+  (with-ctx ()
+    (let* ((server (sock :stream)) (ep (bind-fresh server :tcp))
+           (request (str (format nil "GET / HTTP/1.0~C~C~C~C" #\Return #\Newline #\Return #\Newline)))
+           (reply (str "HTTP/1.0 200 OK
+
+hello")))
+      (multiple-value-bind (client raw) (raw-tcp-client ep)
+        (unwind-protect
+             (destructuring-bind (id empty) (recv-multipart server)
+               (is (= 5 (length id)) "connection announced with a generated routing id")
+               (is (zerop (length empty)))
+               (is (string= "127.0.0.1" (subseq (zmtp:message-property server "Peer-Address") 0 9)))
+               (write-sequence request client)
+               (finish-output client)
+               (is (equalp request (recv-stream-data server id (length request))))
+               (send-multipart server (list id reply))
+               (send-multipart server (list id ""))   ; close the connection
+               (is (equalp reply (read-all-octets client)) "client reads the reply, then EOF")
+               (is (equalp (list id (make-octets 0)) (recv-multipart server))
+                   "disconnection announced"))
+          (sb-bsd-sockets:socket-close raw))))))
+
+(test stream-socket-connects-to-raw-server
+  (let ((listener (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (setf (sb-bsd-sockets:sockopt-reuse-address listener) t)
+    (sb-bsd-sockets:socket-bind listener #(127 0 0 1) 0)
+    (sb-bsd-sockets:socket-listen listener 5)
+    (unwind-protect
+         (with-ctx ()
+           (let* ((port (nth-value 1 (sb-bsd-sockets:socket-name listener)))
+                  (s (sock :stream)))
+             (connect s (format nil "tcp://127.0.0.1:~D" port))
+             (let* ((peer (sb-bsd-sockets:socket-accept listener))
+                    (st (sb-bsd-sockets:socket-make-stream peer :input t :output t
+                                                                :element-type '(unsigned-byte 8))))
+               (unwind-protect
+                    (destructuring-bind (id empty) (recv-multipart s)
+                      (is (zerop (length empty)))
+                      (send-multipart s (list id "ping"))
+                      (let ((buf (make-octets 4)))
+                        (read-sequence buf st)
+                        (is (equalp (str "ping") buf)))
+                      (write-sequence (str "pong") st)
+                      (finish-output st)
+                      (is (equalp (str "pong") (recv-stream-data s id 4)))
+                      (sb-bsd-sockets:socket-close peer)
+                      (is (equalp (list id (make-octets 0)) (recv-multipart s))))
+                 (ignore-errors (sb-bsd-sockets:socket-close peer))))))
+      (sb-bsd-sockets:socket-close listener))))
+
+(test stream-socket-errors
+  (with-ctx ()
+    (let ((s (sock :stream)))
+      (signals zmtp:not-supported (bind s "inproc://stream"))
+      (signals zmtp:host-unreachable (send-multipart s (list (octs 0 0 0 0 1) "x")))
+      ;; (A failed send keeps its earlier frames for a retry, so use a fresh socket.)
+      (signals zmtp:invalid-argument (send (sock :stream) (octs 0 0 0 0 1))))))
+
+;;; Message metadata
+
+(test message-metadata-reports-peer-and-zap-properties
+  (let ((*ctx* (make-context
+                :zap-handler (lambda (req)
+                               (destructuring-bind (user pass) (getf req :credentials)
+                                 (declare (ignore pass))
+                                 (values "200" (zmtp::octets-to-string user)
+                                         '(("Department" . "ops"))))))))
+    (unwind-protect
+         (let* ((server (sock :pull :plain-server t)) (ep (bind-fresh server :tcp))
+                (client (sock :push :plain-username "alice" :plain-password "pw")))
+           (connect client ep)
+           (send client "hi")
+           (is (string= "hi" (recv-string server)))
+           (is (string= "alice" (zmtp:message-property server "User-Id")))
+           (is (string= "ops" (zmtp:message-property server "department")) "case-insensitive")
+           (is (string= "PUSH" (zmtp:message-property server "Socket-Type")))
+           (is (search "127.0.0.1:" (zmtp:message-property server "Peer-Address")))
+           (is (null (zmtp:message-property server "No-Such-Property"))))
+      (context-term *ctx*)))
+  ;; Over inproc there is no peer address or ZAP, but the socket type is known.
+  (with-ctx ()
+    (let* ((a (sock :pull)) (ep (bind-fresh a :inproc)) (b (sock :push)))
+      (connect b ep)
+      (send b "x")
+      (recv a)
+      (is (string= "PUSH" (zmtp:message-property a "Socket-Type")))
+      (is (null (zmtp:message-property a "User-Id"))))))
+
+;;; Event-loop integration
+
+(defun fd-readable-p (fd &optional (ms 0))
+  (logtest 1 (first (zmtp::os-poll (list (cons fd 1)) ms))))
+
+(test socket-fd-signals-readiness
+  ;; :fd becomes readable when the socket's state may have changed; reading
+  ;; :events re-arms it, as with libzmq's ZMQ_FD.
+  (with-ctx ()
+    (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp)) (push (sock :push))
+           (fd (socket-option pull :fd)))
+      (is (integerp fd))
+      (socket-option pull :events)
+      (is (not (fd-readable-p fd)) "nothing has happened yet")
+      (connect push ep)
+      (send push "one")
+      (is (fd-readable-p fd 3000) "a message arrived")
+      (is (wait-until (lambda () (member :pollin (socket-option pull :events)))))
+      (is (string= "one" (recv-string pull)))
+      (socket-option pull :events)
+      (is (not (fd-readable-p fd)) "re-armed by reading :events")
+      (send push "two")
+      (is (fd-readable-p fd 3000))
+      (is (string= "two" (recv-string pull))))))
+
+(test poll-mixes-sockets-and-file-descriptors
+  (with-ctx ()
+    (multiple-value-bind (r w) (sb-unix:unix-pipe)
+      (unwind-protect
+           (let* ((pull (sock :pull)) (ep (bind-fresh pull :inproc)) (push (sock :push)))
+             (connect push ep)
+             (let ((items (list (cons pull '(:pollin)) (cons r '(:pollin)))))
+               (is (null (poll items :timeout 50)) "nothing ready: times out")
+               (sb-unix:unix-write w (octs 1) 0 1)
+               (is (equal (list (cons r '(:pollin))) (poll items :timeout 1000)))
+               (let ((buf (make-octets 1)))
+                 (sb-sys:with-pinned-objects (buf)
+                   (sb-unix:unix-read r (sb-sys:vector-sap buf) 1)))
+               ;; A socket becoming ready wakes a poll that is blocked in poll(2).
+               (let ((sender (sb-thread:make-thread (lambda () (sleep 0.2) (send push "x")))))
+                 (is (equal (list (cons pull '(:pollin))) (poll items :timeout 3000)))
+                 (sb-thread:join-thread sender))
+               (is (string= "x" (recv-string pull)))
+               (is (equal (list (cons w '(:pollout))) (poll (list (cons w '(:pollout))) :timeout 0)))))
+        (sb-unix:unix-close r)
+        (sb-unix:unix-close w)))))

@@ -135,10 +135,32 @@
             (when done (return))))))
     (setf (engine-last-recv e) (now-ms))))
 
+(defun zap-metadata-alist (metadata)
+  "A ZAP handler's metadata, given as an alist of (name . value) or as octets in
+the ZMTP metadata encoding (as libzmq's ZAP replies carry it), as (name . octets)."
+  (cond ((null metadata) '())
+        ((typep metadata '(vector (unsigned-byte 8)))
+         (handler-case (decode-metadata (to-octets metadata))
+           (error () (debug-log "ignoring malformed ZAP metadata") '())))
+        ((listp metadata)
+         (loop for (name . value) in metadata
+               collect (cons (string name) (to-octets (if (stringp value) value (to-octets value))))))
+        (t '())))
+
+(defun engine-peer-metadata (e)
+  "The peer's properties: its handshake metadata, then Peer-Address, User-Id and
+the ZAP handler's metadata (as zmq_msg_gets reports them)."
+  (let ((m (engine-mechanism e)))
+    (append (and m (mechanism-peer-metadata m))
+            (list (cons "Peer-Address" (to-octets (conn-peer-address (engine-conn e)))))
+            (and m (plusp (length (mechanism-user-id m)))
+                 (list (cons "User-Id" (to-octets (mechanism-user-id m)))))
+            (and m (zap-metadata-alist (mechanism-zap-metadata m))))))
+
 (defun engine-attach (e)
   "Connect the engine to its socket after a successful handshake."
   (let* ((s (engine-socket e))
-         (metadata (mechanism-peer-metadata (engine-mechanism e)))
+         (metadata (engine-peer-metadata e))
          (session (engine-session e)))
     (cond (session
            (unless (socket-pipe-ready s (engine-pipe e) metadata
@@ -216,9 +238,13 @@
 
 ;;; Writer
 
+(defun engine-raw-p (e)
+  "True for a STREAM socket's connection: raw bytes, no ZMTP framing or handshake."
+  (eq (socket-type (engine-socket e)) :stream))
+
 (defun engine-heartbeat-ivl (e)
   (let ((ivl (engine-opt e :heartbeat-ivl)))
-    (and ivl (plusp ivl) (>= (engine-peer-minor e) 1) ivl)))
+    (and ivl (plusp ivl) (>= (engine-peer-minor e) 1) (not (engine-raw-p e)) ivl)))
 
 (defun engine-heartbeat-timeout (e)
   (or (engine-opt e :heartbeat-timeout) (engine-heartbeat-ivl e)))
@@ -239,8 +265,42 @@
     (write-frame (conn-out (engine-conn e)) wb :more wm :command wc)))
 
 (defun engine-write-message (e msg)
-  (loop for (frame . rest) on msg
-        do (engine-write-frame e frame (and rest t) nil)))
+  (if (engine-raw-p e)
+      (engine-write-raw e msg)
+      (loop for (frame . rest) on msg
+            do (engine-write-frame e frame (and rest t) nil))))
+
+;;; Raw (STREAM) connections
+;;;
+;;; The socket sees each connection as a routing id.  Inbound, every chunk the
+;;; kernel hands over is one single-frame message; connecting and disconnecting
+;;; are signalled (with :stream-notify) by the two-frame message (empty-frame id),
+;;; which STREAM's XRECV turns into (id empty-frame) like libzmq.  Outbound, the
+;;; data is written as is, and an empty message closes the connection.
+
+(defun engine-write-raw (e msg)
+  (let ((out (conn-out (engine-conn e))))
+    (if (every (lambda (f) (zerop (length f))) msg)
+        (progn (finish-output out)
+               (engine-stop e))
+        (dolist (f msg) (write-sequence f out)))))
+
+(defun engine-raw-notify (e)
+  "Tell a STREAM socket that this connection opened or closed."
+  (when (engine-opt e :stream-notify)
+    (let ((pipe (engine-pipe e)))
+      (mqueue-push (pipe-in pipe) (list +empty-frame+ (or (pipe-routing-id pipe) +empty-frame+))
+                   :force t))))
+
+(defun engine-raw-read-loop (e)
+  (let ((raw (conn-raw (engine-conn e)))
+        (buf (make-octets 65536)))
+    (loop
+      (let ((n (nth-value 1 (sb-bsd-sockets:socket-receive raw buf (length buf)))))
+        (when (or (null n) (zerop n))
+          (return))
+        (setf (engine-last-recv e) (now-ms))
+        (engine-deliver e (list (subseq buf 0 n)))))))
 
 (defun engine-check-timers (e)
   (let ((now (now-ms))
@@ -314,19 +374,24 @@
     (engine-start-writer e ctx)
     (unwind-protect
          (handler-case
-             (progn
-               (handler-case (engine-handshake e)
-                 (error (c)
-                   (engine-event e (typecase c
-                                     (handshake-error (if (handshake-error-auth c)
-                                                          :handshake-failed-auth
-                                                          :handshake-failed-protocol))
-                                     (protocol-error :handshake-failed-protocol)
-                                     (t :handshake-failed-no-detail)))
-                   (error c)))
-               (engine-attach e)
-               (engine-event e :handshake-succeeded)
-               (engine-read-loop e))
+             (if (engine-raw-p e)
+                 (progn
+                   (engine-attach e)
+                   (engine-raw-notify e)
+                   (engine-raw-read-loop e))
+                 (progn
+                   (handler-case (engine-handshake e)
+                     (error (c)
+                       (engine-event e (typecase c
+                                         (handshake-error (if (handshake-error-auth c)
+                                                              :handshake-failed-auth
+                                                              :handshake-failed-protocol))
+                                         (protocol-error :handshake-failed-protocol)
+                                         (t :handshake-failed-no-detail)))
+                       (error c)))
+                   (engine-attach e)
+                   (engine-event e :handshake-succeeded)
+                   (engine-read-loop e)))
            (end-of-file () nil)
            (error (c) (debug-log "reader: ~A" c)))
       (engine-stop e)
@@ -334,6 +399,8 @@
         (sb-thread:join-thread (engine-writer e) :default nil :timeout 5))
       (conn-close (engine-conn e))
       (engine-event e :disconnected)
+      (when (and (engine-attached e) (engine-raw-p e))
+        (ignore-errors (engine-raw-notify e)))
       (when (engine-attached e)
         (if (engine-session e)
             (socket-pipe-lost (engine-socket e) (engine-pipe e))

@@ -12,6 +12,7 @@
    #:bind #:connect #:unbind #:disconnect
    #:socket-option #:subscribe #:unsubscribe
    #:send #:recv #:recv-string #:send-multipart #:recv-multipart
+   #:message-metadata #:message-property
    #:poll #:proxy
    #:socket-monitor #:recv-event
    ;; curve / z85

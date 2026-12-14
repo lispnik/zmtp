@@ -35,7 +35,7 @@
     :plain-server nil :plain-username nil :plain-password nil
     :curve-server nil :curve-publickey nil :curve-secretkey nil :curve-serverkey nil
     :zap-domain ""
-    :immediate nil :conflate nil :ipv6 nil :connect-timeout 0
+    :immediate nil :conflate nil :ipv6 nil :connect-timeout 0 :stream-notify t
     :max-connections 1024
     ;; Unlike libzmq (which leaves keepalive to the OS, normally off), TCP keepalive
     ;; is on, so a peer that vanishes without closing (power loss, pulled cable) is
@@ -54,6 +54,9 @@
    (send-buffer :initform '() :accessor socket-send-buffer)
    (recv-pending :initform '() :accessor socket-recv-pending)
    (rcvmore :initform nil :accessor socket-rcvmore)
+   (last-recv-pipe :initform nil :accessor socket-last-recv-pipe) ; set by XRECV implementations
+   (recv-metadata :initform nil :accessor socket-recv-metadata)    ; of the message RECV is reading
+   (wakeup :initform nil :accessor socket-wakeup)                  ; behind the :fd option
    (endpoints :initform '() :accessor socket-endpoints)
    (accepted-count :initform 0 :accessor socket-accepted-count) ; live accepted connections
    (last-endpoint :initform nil :accessor socket-last-endpoint)
@@ -75,7 +78,8 @@
 (defgeneric socket-class-for-type (type))
 
 (defun make-socket (context type &rest options)
-  "Create a socket of TYPE (:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull).
+  "Create a socket of TYPE (:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull
+:stream).
 OPTIONS is a plist of socket options, e.g. :sndhwm 100 :subscribe \"\"."
   (when (context-terminated context)
     (zerror 'terminated "Context terminated"))
@@ -121,7 +125,16 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
     (:last-endpoint (socket-last-endpoint s))
     (:rcvmore (socket-rcvmore s))
     (:events (with-socket-lock (s)
-               (append (and (xhas-in s) '(:pollin)) (and (xhas-out s) '(:pollout)))))
+               ;; Drain first: anything that changes after this pokes :fd again.
+               (when (socket-wakeup s) (wakeup-drain (socket-wakeup s)))
+               (append (and (or (socket-recv-pending s) (xhas-in s)) '(:pollin))
+                       (and (xhas-out s) '(:pollout)))))
+    (:fd (with-socket-lock (s)
+           (check-socket s)
+           (unless (socket-wakeup s)
+             (setf (socket-wakeup s) (make-wakeup)
+                   (signaler-wakeup (socket-sig s)) (socket-wakeup s)))
+           (wakeup-read-fd (socket-wakeup s))))
     (t (when (eq (getf +default-options+ key :missing) :missing)
          (zerror 'invalid-argument "Unknown socket option ~S" key))
        (with-socket-lock (s) (opt s key)))))
@@ -255,13 +268,29 @@ can then be retried."
             (setf (socket-send-buffer s) '())))
       t)))
 
+(defun message-metadata (s)
+  "The properties of the connection the message last received by RECV on S came
+from, as an alist of (name . octets): the peer's handshake metadata (Socket-Type,
+Identity, ...), Peer-Address, User-Id and any metadata the ZAP handler returned.
+NIL for messages that came from no connection (e.g. an XPUB's own events)."
+  (with-socket-lock (s) (socket-recv-metadata s)))
+
+(defun message-property (s name)
+  "One property (case-insensitive NAME) of the message last received on S, as a
+string, or NIL; like zmq_msg_gets.  See MESSAGE-METADATA."
+  (let ((v (metadata-get (message-metadata s) name)))
+    (and v (sb-ext:octets-to-string (to-octets v) :external-format '(:utf-8 :replacement #\?)))))
+
 (defun recv (s &key dontwait)
   "Receive one frame.  Returns (values octets more-p)."
   (with-socket-lock (s)
     (check-socket s)
     (unless (socket-recv-pending s)
+      (setf (socket-last-recv-pipe s) nil)
       (setf (socket-recv-pending s)
-            (socket-wait s (lambda () (xrecv s)) dontwait (opt s :rcvtimeo))))
+            (socket-wait s (lambda () (xrecv s)) dontwait (opt s :rcvtimeo)))
+      (let ((p (socket-last-recv-pipe s)))
+        (setf (socket-recv-metadata s) (and p (pipe-peer-metadata p)))))
     (let ((frame (pop (socket-recv-pending s))))
       (setf (socket-rcvmore s) (and (socket-recv-pending s) t))
       (values frame (socket-rcvmore s)))))
@@ -304,6 +333,11 @@ LINGER ms (default: the :linger option; -1 waits as long as those peers stay con
         (setf (pipe-terminated p) t))
       (setf (socket-pipes s) '()))
     (with-ignored-errors ("monitor stop") (stop-socket-monitor s))
+    (let ((w (with-socket-lock (s)
+               (prog1 (socket-wakeup s)
+                 (setf (signaler-wakeup (socket-sig s)) nil
+                       (socket-wakeup s) nil)))))
+      (when w (wakeup-close w)))
     (let ((ctx (socket-context s)))
       (sb-thread:with-mutex ((context-mutex ctx))
         (setf (context-sockets ctx) (delete s (context-sockets ctx)))
