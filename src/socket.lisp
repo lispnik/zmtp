@@ -42,7 +42,10 @@
     ;; is on, so a peer that vanishes without closing (power loss, pulled cable) is
     ;; dropped after about 2 minutes instead of holding its threads and fds forever.
     ;; -1 for any of these leaves the OS setting alone.
-    :tcp-keepalive 1 :tcp-keepalive-idle 60 :tcp-keepalive-cnt 6 :tcp-keepalive-intvl 10))
+    :tcp-keepalive 1 :tcp-keepalive-idle 60 :tcp-keepalive-cnt 6 :tcp-keepalive-intvl 10
+    ;; Transport-level options (see transport.lisp); -1 buffer sizes leave the OS default.
+    :sndbuf -1 :rcvbuf -1 :tos 0 :bindtodevice nil :tcp-accept-filter nil
+    :ipc-filter-uid nil :ipc-filter-gid nil :ipc-filter-pid nil :reconnect-stop nil))
 
 (defclass socket ()
   ((context :initarg :context :reader socket-context)
@@ -149,6 +152,7 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
        (zerror 'invalid-argument "Unknown socket option ~S" key))
      (when (member key '(:curve-publickey :curve-secretkey :curve-serverkey))
        (when value (key-octets value key)))
+     (check-transport-option key value)
      (with-socket-lock (s)
        (setf (gethash key (socket-options s))
              (if (eq key :routing-id) (and value (to-octets value)) value))
