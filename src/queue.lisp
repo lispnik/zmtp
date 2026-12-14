@@ -53,6 +53,22 @@ first item covers the ones that follow it."
       (notify (mqueue-reader-signal q)))
     pushed))
 
+(defun mqueue-push-front (q item)
+  "Put ITEM ahead of everything queued, ignoring the high-water mark (a conflating
+queue just holds ITEM).  Returns T."
+  (if (mqueue-conflate q)
+      (mqueue-push q item)
+      (let ((wake nil))
+        (sb-thread:with-mutex ((mqueue-mutex q))
+          (setf wake (null (mqueue-head q)))
+          (push item (mqueue-head q))
+          (unless (mqueue-tail q)
+            (setf (mqueue-tail q) (mqueue-head q)))
+          (incf (mqueue-count q)))
+        (when wake
+          (notify (mqueue-reader-signal q)))
+        t)))
+
 (defun mqueue-pop (q)
   "Returns (values item t) or (values nil nil) if empty."
   (let (item found wake-writer)

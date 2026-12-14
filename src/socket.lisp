@@ -37,6 +37,7 @@
     :zap-domain ""
     :immediate nil :conflate nil :ipv6 nil :connect-timeout 0 :stream-notify t
     :max-connections 1024
+    :router-notify nil :hello-msg nil :disconnect-msg nil :hiccup-msg nil
     :router-handover nil :req-correlate nil :req-relaxed nil :xpub-nodrop nil
     :xpub-manual nil :xpub-welcome-msg nil :xpub-verboser nil :invert-matching nil
     :probe-router nil :connect-routing-id nil :zap-enforce-domain nil
@@ -160,6 +161,16 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
        (setf value (and value (plusp (length (to-octets value))) (to-octets value)))
        (when (and value (> (length value) 255))
          (zerror 'invalid-argument ":connect-routing-id is longer than 255 octets")))
+     (case key
+       (:router-notify
+        ;; A list of :connect and/or :disconnect (a lone keyword is taken as a list).
+        (setf value (if (listp value) value (list value)))
+        (unless (every (lambda (k) (member k '(:connect :disconnect))) value)
+          (zerror 'invalid-argument ":router-notify takes a list of :connect and :disconnect, not ~S"
+                  value)))
+       ((:hello-msg :disconnect-msg :hiccup-msg)
+        ;; "" clears it, like NIL.
+        (setf value (and value (plusp (length (to-octets value))) (to-octets value)))))
      (check-transport-option key value)
      (with-socket-lock (s)
        (setf (gethash key (socket-options s))
@@ -217,7 +228,8 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
   (with-socket-lock (s)
     (when (pipe-connected pipe)
       (setf (pipe-connected pipe) nil)
-      (xpipe-lost s pipe))
+      (xpipe-lost s pipe)
+      (deliver-hiccup-msg s pipe))
     ;; ZMQ_IMMEDIATE: nothing stays queued for a peer that is not there.
     (when (pipe-immediate pipe)
       (mqueue-clear (pipe-out pipe)))
