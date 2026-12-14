@@ -39,6 +39,7 @@
     :max-connections 1024
     :router-handover nil :req-correlate nil :req-relaxed nil :xpub-nodrop nil
     :xpub-manual nil :xpub-welcome-msg nil :xpub-verboser nil :invert-matching nil
+    :xpub-manual-last-value nil :only-first-subscribe nil
     :probe-router nil :connect-routing-id nil :zap-enforce-domain nil
     :socks-proxy nil :socks-username nil :socks-password nil
     ;; Unlike libzmq (which leaves keepalive to the OS, normally off), TCP keepalive
@@ -131,6 +132,7 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
     (:type (socket-type s))
     (:last-endpoint (socket-last-endpoint s))
     (:rcvmore (socket-rcvmore s))
+    (:topics-count (with-socket-lock (s) (topics-count s)))
     (:events (with-socket-lock (s)
                ;; Drain first: anything that changes after this pokes :fd again.
                (when (socket-wakeup s) (wakeup-drain (socket-wakeup s)))

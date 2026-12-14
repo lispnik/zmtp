@@ -39,6 +39,7 @@
                              (:file "sockets")
                              (:file "features")
                              (:file "options-pubsub")
+                             (:file "options-pubsub2")
                              (:file "options-routing")
                              (:file "options-socks")
                              (:file "options-transport"))))
