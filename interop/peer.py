@@ -149,6 +149,45 @@ try:
             time.sleep(0.01)
         out("OK xpub")
 
+    elif SCENARIO == "welcome-sub":
+        s = make(zmq.SUB)
+        s.setsockopt(zmq.SUBSCRIBE, b"WELCOME")
+        attach(s)
+        m = s.recv()
+        if m != b"WELCOME":
+            fail("expected the welcome message, got %r" % m)
+        out("OK welcome")
+
+    elif SCENARIO == "welcome-xpub":
+        s = make(zmq.XPUB, XPUB_WELCOME_MSG=b"WELCOME")
+        attach(s)
+        sub = s.recv()
+        out("SUB", sub.hex())
+        time.sleep(1)
+        out("OK welcome-xpub")
+
+    elif SCENARIO == "invert-sub":
+        s = make(zmq.SUB, INVERT_MATCHING=1)
+        s.setsockopt(zmq.SUBSCRIBE, b"A")
+        attach(s)
+        for _ in range(int(ARGS[0])):
+            m = s.recv()
+            if m.startswith(b"A"):
+                fail("matching message delivered %r" % m)
+        out("OK inverted")
+
+    elif SCENARIO == "invert-pub":
+        s = make(zmq.PUB, INVERT_MATCHING=1)
+        attach(s)
+        deadline = time.time() + float(ARGS[0])
+        i = 0
+        while time.time() < deadline:
+            s.send(b"A-skip %d" % i)
+            s.send(b"B-take %d" % i)
+            i += 1
+            time.sleep(0.01)
+        out("OK published", i)
+
     elif SCENARIO == "pull-sink":
         s = make(zmq.PULL)
         attach(s)

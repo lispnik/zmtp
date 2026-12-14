@@ -512,14 +512,22 @@ depth of the trie (the length of a topic) does not matter."
   ((mtrie :initform (make-subs) :reader pub-mtrie)
    (send-mark :initform 0 :type fixnum)))
 
+;; :xpub-manual: subscriptions from peers are only passed up; the application
+;; applies them with SUBSCRIBE/UNSUBSCRIBE on the XPUB, which act on the pipe the
+;; subscription it last received came from.  MANUAL-SUBS records what each peer
+;; asked for, so that its departure can be passed up as cancels.
 (defclass xpub-socket (pub-socket)
-  ((up-queue :initform '())             ; messages for XRECV, oldest first
+  ((up-queue :initform '())             ; (msg . pipe) for XRECV, oldest first
    (up-tail :initform nil)              ; last cons of UP-QUEUE, for appending in O(1)
-   (topics :initform (make-subs))))
+   (topics :initform (make-subs))
+   (manual-subs :initform (make-hash-table :test #'eq))  ; pipe -> subs it asked for
+   (manual-pipe :initform nil)))        ; pipe of the last subscription XRECV returned
 
-(defun up-enqueue (s msg)
+(defun up-enqueue (s msg &optional (pipe :keep))
+  "Queue MSG for XRECV.  PIPE is the peer a subscription came from (NIL for none);
+:KEEP leaves the :xpub-manual target alone when MSG is read."
   (with-slots (up-queue up-tail) s
-    (let ((cell (list msg)))
+    (let ((cell (list (cons msg pipe))))
       (if up-queue
           (setf (cdr up-tail) cell)
           (setf up-queue cell))
@@ -527,12 +535,11 @@ depth of the trie (the length of a topic) does not matter."
 
 (defgeneric note-subscription (s pipe subscribe-p topic msg))
 
-(defmethod note-subscription ((s pub-socket) pipe subscribe-p topic msg)
+(defun pub-apply-subscription (s pipe subscribe-p topic)
   "Record a peer's subscribe or cancel.  As in libzmq, each pipe holds a set of
 topics, not a count: a repeated subscribe changes nothing and one cancel removes
 the topic.  (Peers send a cancel only when they drop their last reference.)
 Returns T if the pipe's set changed."
-  (declare (ignore msg))
   (let ((subs (pipe-subs pipe)))
     (if subscribe-p
         (when (zerop (sub-count subs topic))
@@ -543,17 +550,32 @@ Returns T if the pipe's set changed."
           (mtrie-remove (pub-mtrie s) topic pipe)
           t))))
 
+(defmethod note-subscription ((s pub-socket) pipe subscribe-p topic msg)
+  (declare (ignore msg))
+  (pub-apply-subscription s pipe subscribe-p topic))
+
 (defmethod note-subscription ((s xpub-socket) pipe subscribe-p topic msg)
-  ;; TOPICS counts the pipes subscribed to each topic; the first subscriber and
-  ;; the last cancel go upstream (every subscribe, with :xpub-verbose).
-  (let ((changed (call-next-method)))
-    (with-slots (up-queue topics) s
-      (if subscribe-p
-          (when (or (and changed (sub-add topics topic)) (opt s :xpub-verbose))
-            (up-enqueue s msg))
-          (when (and changed (sub-remove topics topic))
-            (up-enqueue s msg))))
-    changed))
+  (with-slots (topics manual-subs) s
+    (if (opt s :xpub-manual)
+        ;; Every subscribe and cancel goes up, duplicates included; nothing is applied.
+        (let ((asked (or (gethash pipe manual-subs)
+                         (setf (gethash pipe manual-subs) (make-subs)))))
+          (if subscribe-p
+              (when (zerop (sub-count asked topic)) (sub-add asked topic))
+              (sub-remove asked topic))
+          (up-enqueue s msg pipe)
+          nil)
+        ;; TOPICS counts the pipes subscribed to each topic; the first subscriber
+        ;; and the last cancel go upstream (every subscribe with :xpub-verbose,
+        ;; every subscribe and cancel with :xpub-verboser).
+        (let ((changed (pub-apply-subscription s pipe subscribe-p topic))
+              (verboser (opt s :xpub-verboser)))
+          (if subscribe-p
+              (when (or (and changed (sub-add topics topic)) (opt s :xpub-verbose) verboser)
+                (up-enqueue s msg))
+              (when (or (and changed (sub-remove topics topic)) verboser)
+                (up-enqueue s msg)))
+          changed))))
 
 (defun process-subscriptions (s)
   "Consume subscribe/cancel messages that peers have sent to a PUB/XPUB socket."
@@ -573,19 +595,49 @@ Returns T if the pipe's set changed."
   (reap-pipes s))
 
 (defun drop-pipe-subscriptions (s pipe)
-  (when (pipe-subscriptions pipe)
-    (map-subs (lambda (topic count)
-                (declare (ignore count))
-                (mtrie-remove (pub-mtrie s) topic pipe))
-              (pipe-subscriptions pipe)))
-  (when (and (typep s 'xpub-socket) (pipe-subscriptions pipe))
-    (with-slots (up-queue topics) s
+  (let ((subs (pipe-subscriptions pipe))
+        (xpub (typep s 'xpub-socket)))
+    (when subs
       (map-subs (lambda (topic count)
-                  (dotimes (i count)
-                    (when (sub-remove topics topic)
-                      (up-enqueue s (subscription-message nil topic)))))
-                (pipe-subscriptions pipe))))
+                  (declare (ignore count))
+                  (mtrie-remove (pub-mtrie s) topic pipe)
+                  ;; Cancels for the topics this pipe held go upstream as if it
+                  ;; had sent them (under :xpub-manual, those it asked for do).
+                  (when xpub
+                    (when (and (or (sub-remove (slot-value s 'topics) topic)
+                                   (opt s :xpub-verboser))
+                               (not (opt s :xpub-manual)))
+                      (up-enqueue s (subscription-message nil topic) nil))))
+                subs))
+    (when xpub
+      (with-slots (manual-subs manual-pipe) s
+        (let ((asked (gethash pipe manual-subs)))
+          (when asked
+            (remhash pipe manual-subs)
+            (when (opt s :xpub-manual)
+              (map-subs (lambda (topic count)
+                          (declare (ignore count))
+                          (up-enqueue s (subscription-message nil topic) nil))
+                        asked))))
+        (when (eq manual-pipe pipe)
+          (setf manual-pipe nil)))))
   (setf (pipe-subscriptions pipe) nil))
+
+(defun xpub-manual-subscribe (s subscribe-p topic)
+  "SUBSCRIBE/UNSUBSCRIBE on an :xpub-manual XPUB: apply TOPIC to the peer whose
+subscription was last received (nothing if there is none, as in libzmq)."
+  (unless (opt s :xpub-manual)
+    (zerror 'invalid-argument "XPUB sockets take SUBSCRIBE/UNSUBSCRIBE only with :xpub-manual"))
+  (let ((p (slot-value s 'manual-pipe)))
+    (when (and p (not (pipe-terminated p)) (member p (socket-pipes s) :test #'eq))
+      (pub-apply-subscription s p subscribe-p topic))))
+
+(defmethod xpipe-ready ((s xpub-socket) pipe)
+  (and (call-next-method)
+       (let ((welcome (opt s :xpub-welcome-msg)))
+         (when (and welcome (plusp (length welcome)))
+           (mqueue-push (pipe-out pipe) (list (to-octets welcome)) :force t))
+         t)))
 
 (defmethod xpipe-lost ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
 (defmethod xdetach ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
@@ -594,27 +646,35 @@ Returns T if the pipe's set changed."
   (setf (slot-value s 'send-mark)
         (logand (1+ (slot-value s 'send-mark)) most-positive-fixnum)))
 
+(defun map-pub-targets (fn s frame)
+  "Call FN once on each live, connected pipe that a message whose first frame is
+FRAME goes to: those subscribed to a prefix of it or, with :invert-matching, all
+the others (including peers with no subscriptions, as in libzmq)."
+  (let ((mark (next-send-mark s)))
+    (flet ((live-p (p) (and (pipe-connected p) (not (pipe-terminated p)))))
+      (if (opt s :invert-matching)
+          (progn
+            (mtrie-map-matches (lambda (p) (setf (pipe-match-mark p) mark)) (pub-mtrie s) frame)
+            (dolist (p (socket-pipes s))
+              (when (and (/= (pipe-match-mark p) mark) (live-p p))
+                (funcall fn p))))
+          (mtrie-map-matches (lambda (p)
+                               (when (and (/= (pipe-match-mark p) mark) (live-p p))
+                                 (setf (pipe-match-mark p) mark)
+                                 (funcall fn p)))
+                             (pub-mtrie s) frame)))))
+
 (defmethod xsend ((s pub-socket) msg)
   (process-subscriptions s)
   ;; :xpub-nodrop: rather than drop for a subscriber at its HWM, send nothing and
   ;; report back-pressure (NIL: the caller waits, or AGAIN with DONTWAIT).
   (when (opt s :xpub-nodrop)
-    (let ((mark (next-send-mark s)) (blocked nil))
-      (mtrie-map-matches (lambda (p)
-                           (when (and (/= (pipe-match-mark p) mark)
-                                      (pipe-connected p) (not (pipe-terminated p)))
-                             (setf (pipe-match-mark p) mark)
-                             (when (mqueue-full-p (pipe-out p)) (setf blocked t))))
-                         (pub-mtrie s) (first msg))
+    (let ((blocked nil))
+      (map-pub-targets (lambda (p) (when (mqueue-full-p (pipe-out p)) (setf blocked t)))
+                       s (first msg))
       (when blocked
         (return-from xsend nil))))
-  (let ((mark (next-send-mark s)))
-    (mtrie-map-matches (lambda (p)
-                         (when (and (/= (pipe-match-mark p) mark)
-                                    (pipe-connected p) (not (pipe-terminated p)))
-                           (setf (pipe-match-mark p) mark)
-                           (mqueue-push (pipe-out p) msg)))
-                       (pub-mtrie s) (first msg)))
+  (map-pub-targets (lambda (p) (mqueue-push (pipe-out p) msg)) s (first msg))
   t)
 
 (defmethod xrecv ((s pub-socket)) (not-supported s "recv"))
@@ -623,8 +683,12 @@ Returns T if the pipe's set changed."
 
 (defmethod xrecv ((s xpub-socket))
   (process-subscriptions s)
-  (with-slots (up-queue) s
-    (when up-queue (pop up-queue))))
+  (with-slots (up-queue manual-pipe) s
+    (let ((entry (pop up-queue)))
+      (when entry
+        (unless (eq (cdr entry) :keep)
+          (setf manual-pipe (cdr entry)))
+        (car entry)))))
 
 (defmethod xhas-in ((s xpub-socket))
   (process-subscriptions s)
@@ -655,36 +719,43 @@ Returns T if the pipe's set changed."
     (when (if subscribe-p (sub-add subscriptions topic) (sub-remove subscriptions topic))
       (dist-send s (subscription-message subscribe-p topic) :only-connected nil :force t))))
 
-(defun subscribe (s topic)
-  "Subscribe a SUB/XSUB socket to messages whose first frame starts with TOPIC (\"\" = all)."
-  (unless (typep s 'sub-socket) (not-supported s "subscribe"))
+(defun %subscribe-any (s subscribe-p topic op)
+  (unless (typep s '(or sub-socket xpub-socket)) (not-supported s op))
   (with-socket-lock (s)
     (check-socket s)
-    (%subscribe s t (to-octets topic)))
+    (if (typep s 'xpub-socket)
+        (xpub-manual-subscribe s subscribe-p (to-octets topic))
+        (%subscribe s subscribe-p (to-octets topic))))
   t)
 
+(defun subscribe (s topic)
+  "Subscribe a SUB/XSUB socket to messages whose first frame starts with TOPIC (\"\" = all).
+On an XPUB with :xpub-manual, subscribe the peer whose subscription was last received."
+  (%subscribe-any s t topic "subscribe"))
+
 (defun unsubscribe (s topic)
-  (unless (typep s 'sub-socket) (not-supported s "unsubscribe"))
-  (with-socket-lock (s)
-    (check-socket s)
-    (%subscribe s nil (to-octets topic)))
-  t)
+  (%subscribe-any s nil topic "unsubscribe"))
+
+(defun sub-wants-p (s frame)
+  "Whether a SUB/XSUB delivers a message whose first frame is FRAME: it matches a
+subscription or, with :invert-matching, it matches none."
+  (let ((match (sub-match-p (slot-value s 'subscriptions) frame)))
+    (if (opt s :invert-matching) (not match) match)))
 
 (defmethod xrecv ((s sub-socket))
   (loop
     (let ((msg (fq-recv s)))
       (unless msg (return nil))
-      (when (sub-match-p (slot-value s 'subscriptions) (first msg))
+      (when (sub-wants-p s (first msg))
         (return msg)))))
 
 (defmethod xhas-in ((s sub-socket))
-  (let ((subs (slot-value s 'subscriptions)))
-    (dolist (p (socket-pipes s) nil)
-      (loop
-        (multiple-value-bind (msg found) (mqueue-peek (pipe-in p))
-          (cond ((not found) (return))
-                ((sub-match-p subs (first msg)) (return-from xhas-in t))
-                (t (mqueue-pop (pipe-in p)))))))))
+  (dolist (p (socket-pipes s) nil)
+    (loop
+      (multiple-value-bind (msg found) (mqueue-peek (pipe-in p))
+        (cond ((not found) (return))
+              ((sub-wants-p s (first msg)) (return-from xhas-in t))
+              (t (mqueue-pop (pipe-in p))))))))
 
 (defmethod xsend ((s sub-socket) msg)
   (declare (ignore msg))

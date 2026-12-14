@@ -38,6 +38,7 @@
     :immediate nil :conflate nil :ipv6 nil :connect-timeout 0 :stream-notify t
     :max-connections 1024
     :router-handover nil :req-correlate nil :req-relaxed nil :xpub-nodrop nil
+    :xpub-manual nil :xpub-welcome-msg nil :xpub-verboser nil :invert-matching nil
     ;; Unlike libzmq (which leaves keepalive to the OS, normally off), TCP keepalive
     ;; is on, so a peer that vanishes without closing (power loss, pulled cable) is
     ;; dropped after about 2 minutes instead of holding its threads and fds forever.

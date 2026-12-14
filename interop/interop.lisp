@@ -186,6 +186,45 @@
         (is (uiop:string-prefix-p "topic" (zmtp:recv-string sub))))
       (is-ok peer))))
 
+;;; PUB/SUB options
+
+(test lisp-xpub-welcome-to-libzmq-sub
+  (with-ctx ()
+    (let* ((xpub (sock :xpub :xpub-welcome-msg "WELCOME"))
+           (ep (zmtp:bind xpub "tcp://127.0.0.1:*"))
+           (peer (start-peer "welcome-sub" ep)))
+      (is (equalp (ostr (format nil "~CWELCOME" (code-char 1))) (zmtp:recv xpub)))
+      (is-ok peer))))
+
+(test libzmq-xpub-welcome-to-lisp-sub
+  (with-ctx ()
+    (let* ((peer (start-peer "welcome-xpub" "bind"))
+           (sub (sock :sub :subscribe "WELCOME")))
+      (zmtp:connect sub (peer-endpoint peer))
+      (is (string= "WELCOME" (zmtp:recv-string sub)))
+      (is-ok peer))))
+
+(test lisp-inverted-pub-to-libzmq-inverted-sub
+  (with-ctx ()
+    (let* ((pub (sock :pub :invert-matching t))
+           (ep (zmtp:bind pub "tcp://127.0.0.1:*"))
+           (peer (start-peer "invert-sub" ep 10)))
+      (loop repeat 600
+            while (uiop:process-alive-p (peer-process peer))
+            do (zmtp:send pub "A-unwanted")
+               (zmtp:send pub "B-wanted")
+               (sleep 0.01))
+      (is-ok peer))))
+
+(test libzmq-inverted-pub-to-lisp-inverted-sub
+  (with-ctx ()
+    (let* ((peer (start-peer "invert-pub" "bind" 3))
+           (sub (sock :sub :invert-matching t :subscribe "A")))
+      (zmtp:connect sub (peer-endpoint peer))
+      (dotimes (i 20)
+        (is (uiop:string-prefix-p "B-take" (zmtp:recv-string sub))))
+      (is-ok peer))))
+
 ;;; Monitor events: libzmq's numbering and libzmq's (pyzmq's) decoder
 
 (defun peer-lines-with (peer prefix)
