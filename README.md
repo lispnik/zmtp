@@ -82,8 +82,22 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
 :plain-username :plain-password`, `:curve-server :curve-publickey :curve-secretkey
 :curve-serverkey` (Z85 strings or 32 octets), `:zap-domain`, `:immediate`, `:conflate`,
 `:ipv6`, `:connect-timeout` (0 = until the OS gives up), `:tcp-keepalive
-:tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl` (-1 = OS default); read-only
-`:type :last-endpoint :rcvmore :events`.
+:tcp-keepalive-idle :tcp-keepalive-cnt :tcp-keepalive-intvl` (-1 = OS default), and
+`:max-connections`; read-only `:type :last-endpoint :rcvmore :events`.
+
+Two defaults differ from libzmq, because each connection here costs a reader and a writer
+thread:
+
+- `:tcp-keepalive` is 1, with `:tcp-keepalive-idle` 60, `:tcp-keepalive-intvl` 10 and
+  `:tcp-keepalive-cnt` 6 (libzmq: -1, leaving keepalive to the OS, normally off). A peer
+  that vanishes without closing (power loss, pulled cable) is dropped after about two
+  minutes instead of holding its threads and file descriptors until the context ends.
+  Set `:tcp-keepalive -1` for libzmq's behaviour; heartbeats (`:heartbeat-ivl`) detect a
+  dead peer faster.
+- `:max-connections` (1024; -1 = unlimited, libzmq's behaviour) caps the connections a
+  socket accepts at once. Further ones are closed as soon as they are accepted, with an
+  `:accept-failed` monitor event; a peer turned away retries like after any failed
+  connection.
 
 - `:immediate` — a connecting socket only queues messages to peers whose connection is
   complete, and drops what is queued for a peer when its connection is lost. Set it

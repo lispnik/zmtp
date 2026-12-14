@@ -390,7 +390,31 @@ host name each of its addresses is tried in turn."
           (ignore-errors (delete-file (slot-value l 'ipc-path))))
         (socket-event s :closed fd (endpoint-name l))))))
 
+(defun claim-connection-slot (s)
+  "Count one more accepted connection on S, or return NIL if :max-connections are
+already open (each costs a reader and a writer thread)."
+  (with-socket-lock (s)
+    (let ((max (opt s :max-connections)))
+      (when (or (not (integerp max)) (minusp max) (< (socket-accepted-count s) max))
+        (incf (socket-accepted-count s))
+        t))))
+
+(defun release-connection-slot (s)
+  (with-socket-lock (s)
+    (decf (socket-accepted-count s))))
+
 (defun listener-start-engine (l ctx new)
+  (let ((s (listener-socket l)))
+    (if (claim-connection-slot s)
+        (let ((started nil))
+          ;; Once the engine thread runs, it releases the slot when it ends.
+          (unwind-protect (progn (%listener-start-engine l ctx new) (setf started t))
+            (unless started (release-connection-slot s))))
+        (progn
+          (ignore-errors (sb-bsd-sockets:socket-close new))
+          (socket-event s :accept-failed 0 (endpoint-name l))))))
+
+(defun %listener-start-engine (l ctx new)
   (setf (sb-bsd-sockets:non-blocking-mode new) nil)
   (apply-tcp-options (listener-socket l) new)
   (socket-event (listener-socket l) :accepted (sb-bsd-sockets:socket-file-descriptor new)
@@ -403,6 +427,7 @@ host name each of its addresses is tried in turn."
     (context-spawn ctx "zmtp connection"
                    (lambda ()
                      (unwind-protect (engine-run e)
+                       (release-connection-slot (listener-socket l))
                        (sb-thread:with-mutex ((listener-mutex l))
                          (setf (listener-engines l) (delete e (listener-engines l)))))))))
 

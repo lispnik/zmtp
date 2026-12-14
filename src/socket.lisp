@@ -36,7 +36,12 @@
     :curve-server nil :curve-publickey nil :curve-secretkey nil :curve-serverkey nil
     :zap-domain ""
     :immediate nil :conflate nil :ipv6 nil :connect-timeout 0
-    :tcp-keepalive -1 :tcp-keepalive-idle -1 :tcp-keepalive-cnt -1 :tcp-keepalive-intvl -1))
+    :max-connections 1024
+    ;; Unlike libzmq (which leaves keepalive to the OS, normally off), TCP keepalive
+    ;; is on, so a peer that vanishes without closing (power loss, pulled cable) is
+    ;; dropped after about 2 minutes instead of holding its threads and fds forever.
+    ;; -1 for any of these leaves the OS setting alone.
+    :tcp-keepalive 1 :tcp-keepalive-idle 60 :tcp-keepalive-cnt 6 :tcp-keepalive-intvl 10))
 
 (defclass socket ()
   ((context :initarg :context :reader socket-context)
@@ -50,6 +55,7 @@
    (recv-pending :initform '() :accessor socket-recv-pending)
    (rcvmore :initform nil :accessor socket-rcvmore)
    (endpoints :initform '() :accessor socket-endpoints)
+   (accepted-count :initform 0 :accessor socket-accepted-count) ; live accepted connections
    (last-endpoint :initform nil :accessor socket-last-endpoint)
    (monitor :initform nil :accessor socket-monitor-state
             :documentation "NIL, or (pair-socket . event-list) while SOCKET-MONITOR is active.")

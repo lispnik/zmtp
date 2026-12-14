@@ -429,7 +429,7 @@
                       :tcp-keepalive-cnt 4 :tcp-keepalive-intvl 5))
            (req (sock :req :tcp-keepalive 1 :tcp-keepalive-idle 30)))
       (is (= 1 (socket-option rep :tcp-keepalive)))
-      (is (= -1 (socket-option req :tcp-keepalive-cnt)))
+      (is (= 6 (socket-option req :tcp-keepalive-cnt)) "keepalive is on by default")
       (connect req (bind-fresh rep :tcp))
       (send req "hello")
       (is (string= "hello" (recv-string rep)))
@@ -447,4 +447,44 @@
                (is (eql 33 (zmtp::tcp-keepalive-option raw :idle)))
                (is (eql 4 (zmtp::tcp-keepalive-option raw :cnt)))
                (is (eql 7 (zmtp::tcp-keepalive-option raw :intvl))))))
+      (sb-bsd-sockets:socket-close raw)))
+  ;; By default keepalive is on, so a peer that vanishes is noticed in ~2 minutes.
+  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect
+         (with-ctx ()
+           (zmtp::apply-tcp-options (sock :push) raw)
+           (is (sb-bsd-sockets:sockopt-keep-alive raw))
+           (when zmtp::+tcp-keepalive-options+
+             (is (eql 60 (zmtp::tcp-keepalive-option raw :idle)))
+             (is (eql 6 (zmtp::tcp-keepalive-option raw :cnt)))
+             (is (eql 10 (zmtp::tcp-keepalive-option raw :intvl)))))
+      (sb-bsd-sockets:socket-close raw)))
+  ;; -1 leaves the OS setting (off) alone.
+  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect
+         (with-ctx ()
+           (zmtp::apply-tcp-options (sock :push :tcp-keepalive -1) raw)
+           (is (not (sb-bsd-sockets:sockopt-keep-alive raw))))
       (sb-bsd-sockets:socket-close raw))))
+
+;;; Connection limit
+
+(test max-connections-limits-accepted-peers
+  ;; Each accepted connection costs two threads, so a socket takes at most
+  ;; :max-connections of them; others are closed at once and retry.
+  (with-ctx ()
+    (let* ((pull (sock :pull :max-connections 2)) (ep (bind-fresh pull :tcp))
+           (pushers (loop repeat 3 collect (sock :push :reconnect-ivl 20))))
+      (is (= 1024 (socket-option (sock :pull) :max-connections)))
+      (loop for p in pushers for i from 0
+            do (connect p ep)
+               (send p (format nil "~D" i))
+               (settle))
+      (let ((got (list (recv-string pull) (recv-string pull))))
+        (is (equal '("0" "1") (sort got #'string<))))
+      (signals zmtp:again (progn (settle) (recv pull :dontwait t)))
+      (is (= 2 (zmtp::socket-accepted-count pull)))
+      ;; A slot frees up when a connection ends; the third peer then gets in.
+      (close (first pushers))
+      (is (string= "2" (recv-string pull)))
+      (is (wait-until (lambda () (= 2 (zmtp::socket-accepted-count pull))))))))
