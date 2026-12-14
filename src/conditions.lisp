@@ -4,7 +4,9 @@
 
 (define-condition zmtp-error (error)
   ((code :initarg :code :initform :error :reader zmtp-error-code)
-   (message :initarg :message :initform nil :reader zmtp-error-message))
+   (message :initarg :message :initform nil :reader zmtp-error-message)
+   (errno :initarg :errno :initform nil :reader zmtp-error-errno
+          :documentation "The OS errno behind the error, when there is one."))
   (:report (lambda (c s)
              (format s "ZMTP error ~A~@[: ~A~]" (zmtp-error-code c) (zmtp-error-message c)))))
 

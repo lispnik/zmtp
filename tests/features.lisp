@@ -264,7 +264,7 @@
       (connect push "tcp://10.255.255.1:5555")
       ;; A timed-out (or refused) attempt is followed by a retry well within a second.
       (let ((start (get-internal-real-time)))
-        (is (eq :connect-retried (first (first (events-until mon :connect-retried)))))
+        (is (eq :connect-retried (first (car (last (events-until mon :connect-retried))))))
         (is (< (- (get-internal-real-time) start) internal-time-units-per-second))))))
 
 (test ipv6-loopback-req-rep
@@ -335,7 +335,8 @@
       (is (equal '(:accepted :handshake-succeeded)
                  (mapcar #'first (events-until smon :handshake-succeeded))))
       (let ((events (events-until cmon :handshake-succeeded)))
-        (is (equal '(:connected :handshake-succeeded) (mapcar #'first events)))
+        (is (equal '(:connected :handshake-succeeded)
+                   (remove :connect-delayed (mapcar #'first events))))
         (is (every (lambda (e) (string= ep (third e))) events)))
       (close client)
       ;; The client's own teardown races its monitor shutdown, so only the last event is certain.
@@ -352,7 +353,7 @@
       (unbind listener ep)                ; a port that now refuses connections
       (settle)
       (connect client ep)
-      (let ((e (first (events-until mon :connect-retried))))
+      (let ((e (car (last (events-until mon :connect-retried)))))
         (is (equal (list :connect-retried 50 ep) e))))))
 
 (test monitor-event-filter-and-stop

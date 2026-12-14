@@ -144,6 +144,10 @@ a name's IPv6 addresses first."
   #-(or linux darwin freebsd) '()
   "setsockopt names for the keepalive idle time, probe interval and probe count.")
 
+(defparameter +tcp-maxrt-option+ #+linux 18 #+darwin #x80 #-(or linux darwin) nil
+  "TCP_USER_TIMEOUT (Linux, in ms) or TCP_RXT_CONNDROPTIME (macOS, in seconds), for :tcp-maxrt.")
+(defconstant +einval+ 22)
+
 (defun raw-calls-supported-p ()
   (and +af-inet6+ +einprogress+ +sol-socket+ +so-error+ t))
 
@@ -176,6 +180,18 @@ a name's IPv6 addresses first."
   "Current value of keepalive parameter WHICH on RAW, or NIL if it cannot be read."
   (let ((name (getf +tcp-keepalive-options+ which)))
     (and name (getsockopt-int (sb-bsd-sockets:socket-file-descriptor raw) +ipproto-tcp+ name))))
+
+(defun apply-tcp-maxrt (s raw)
+  "Limit how long unacknowledged data (or a SYN) is retransmitted before the
+connection is dropped, as :tcp-maxrt (ms) asks.  0 leaves the OS default; on
+systems without such an option it is ignored."
+  (let ((ms (opt s :tcp-maxrt)))
+    (when (and +tcp-maxrt-option+ (integerp ms) (plusp ms) (inet-socket-p raw))
+      (setsockopt-int (sb-bsd-sockets:socket-file-descriptor raw) +ipproto-tcp+ +tcp-maxrt-option+
+                      #+darwin (ceiling ms 1000) #-darwin ms))))
+
+(defvar *connect-endpoint* ""
+  "The endpoint a session is connecting to, for the :connect-delayed event.")
 
 (defun put-host-order (v offset n size)
   "Store the SIZE-octet integer N at OFFSET in the machine's own byte order."
@@ -232,6 +248,7 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
              ;; Buffer sizes before the SYN, so the window scale reflects :rcvbuf.
              (apply-buffer-and-tos-options s raw)
              (apply-bindtodevice s raw)
+             (apply-tcp-maxrt s raw)
              (if (not (raw-calls-supported-p))
                  (handler-case (sb-bsd-sockets:socket-connect raw address port)
                    (sb-bsd-sockets:connection-refused-error (c)
@@ -242,6 +259,7 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
                      (unless done
                        (unless (eql errno +einprogress+)
                          (fail-errno errno))
+                       (socket-event s :connect-delayed errno *connect-endpoint*)
                        (let* ((timeout (opt s :connect-timeout))
                               (deadline (and timeout (plusp timeout) (+ (now-ms) timeout))))
                          (loop
@@ -268,17 +286,27 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
   (if (zerop scope-id)
       (handler-case (sb-bsd-sockets:socket-bind raw address port)
         (sb-bsd-sockets:address-in-use-error ()
-          (zerror 'address-in-use "Address in use: ~A" endpoint))
+          (error 'address-in-use :errno +eaddrinuse+
+                                 :message (format nil "Address in use: ~A" endpoint)))
         (error (c)
-          (zerror 'invalid-argument "Cannot bind ~A: ~A" endpoint c)))
+          (error 'invalid-argument :errno (os-error-errno c)
+                                   :message (format nil "Cannot bind ~A: ~A" endpoint c))))
       (multiple-value-bind (done errno)
           (%sys-bind (sb-bsd-sockets:socket-file-descriptor raw) (make-sockaddr address port scope-id))
         (cond (done)
-              ((eql errno +eaddrinuse+) (zerror 'address-in-use "Address in use: ~A" endpoint))
-              (t (zerror 'invalid-argument "Cannot bind ~A: ~A" endpoint (sb-int:strerror errno)))))))
+              ((eql errno +eaddrinuse+)
+               (error 'address-in-use :errno errno :message (format nil "Address in use: ~A" endpoint)))
+              (t (error 'invalid-argument :errno errno
+                                          :message (format nil "Cannot bind ~A: ~A"
+                                                           endpoint (sb-int:strerror errno))))))))
+
+(defun os-error-errno (c)
+  "The errno of an sb-bsd-sockets error C, else NIL."
+  (and (typep c 'sb-bsd-sockets:socket-error)
+       (sb-bsd-sockets::socket-error-errno c)))
 
 (defun apply-tcp-options (s raw)
-  "TCP_NODELAY plus the :tcp-keepalive* options (-1 leaves the OS default alone)."
+  "TCP_NODELAY, the :tcp-keepalive* options (-1 leaves the OS default alone) and :tcp-maxrt."
   (when (typep raw '(or sb-bsd-sockets:inet-socket sb-bsd-sockets:inet6-socket))
     (ignore-errors (setf (sb-bsd-sockets:sockopt-tcp-nodelay raw) t))
     (let ((keepalive (opt s :tcp-keepalive)))
@@ -291,7 +319,8 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
                 (intvl (positive :tcp-keepalive-intvl)))
             (when idle (set-tcp-keepalive-option raw :idle idle))
             (when cnt (set-tcp-keepalive-option raw :cnt cnt))
-            (when intvl (set-tcp-keepalive-option raw :intvl intvl))))))))
+            (when intvl (set-tcp-keepalive-option raw :intvl intvl))))))
+    (apply-tcp-maxrt s raw)))
 
 (defun tcp-connect-host (s host port stopped-p)
   "TCP-CONNECT to HOST:PORT, trying each address of a host name in turn."
@@ -414,6 +443,9 @@ the OS does).  Returns the connected sb-bsd-sockets socket."
          (zerror 'not-supported "~S needs peer credentials, unavailable on this OS" key))
        (when (and value (eq key :ipc-filter-pid) (not (ipc-pid-supported-p)))
          (zerror 'not-supported ":ipc-filter-pid is only supported on Linux and macOS")))
+      (:backlog (unless (integerp value) (bad)))
+      (:tcp-maxrt (unless (and (integerp value) (>= value 0)) (bad)))
+      (:use-fd (unless (and (integerp value) (>= value -1)) (bad)))
       (:reconnect-stop
        (unless (and (listp value)
                     (every (lambda (k) (member k '(:conn-refused :handshake-failed :after-disconnect)))
@@ -704,6 +736,12 @@ both are 0, only when the proxy closes the connection)."
    (engines :initform '() :accessor listener-engines)))
 
 (defun make-listener (s endpoint address)
+  (let ((fd (opt s :use-fd)))
+    (if (and (integerp fd) (>= fd 0))
+        (adopt-listener s endpoint address fd)
+        (%make-listener s endpoint address))))
+
+(defun %make-listener (s endpoint address)
   (let (raw name ipc-path)
     (ecase (first address)
       (:tcp
@@ -732,10 +770,91 @@ both are 0, only when the proxy closes the connection)."
        (handler-case (sb-bsd-sockets:socket-bind raw ipc-path)
          (error (c)
            (sb-bsd-sockets:socket-close raw)
-           (zerror 'address-in-use "Cannot bind ~A: ~A" endpoint c)))))
-    (sb-bsd-sockets:socket-listen raw 128)
+           (error 'address-in-use :errno (os-error-errno c)
+                                  :message (format nil "Cannot bind ~A: ~A" endpoint c))))))
+    (sb-bsd-sockets:socket-listen raw (opt s :backlog))
     (setf (sb-bsd-sockets:non-blocking-mode raw) t)
     (make-instance 'listener :socket s :raw raw :name name :requested endpoint :ipc-path ipc-path)))
+
+(defparameter +af-unix+ 1)
+(defparameter +so-type+ #+linux 3 #+(or darwin freebsd) #x1008 #-(or linux darwin freebsd) nil)
+(defparameter +so-acceptconn+ #+linux 30 #+(or darwin freebsd) 2 #-(or linux darwin freebsd) nil)
+(defconstant +sock-stream+ 1)
+
+(defun local-sockaddr (fd)
+  "The local address of FD from getsockname(2), as raw sockaddr octets, or NIL."
+  (let ((buf (make-octets 128)))
+    (sb-alien:with-alien ((len sb-alien:unsigned-int 128))
+      (sb-sys:with-pinned-objects (buf)
+        (and (zerop (sb-alien:alien-funcall
+                     (sb-alien:extern-alien "getsockname"
+                                            (function sb-alien:int sb-alien:int
+                                                      sb-sys:system-area-pointer (* sb-alien:unsigned-int)))
+                     fd (sb-sys:vector-sap buf) (sb-alien:addr len)))
+             (subseq buf 0 (min len 128)))))))
+
+(defun sockaddr-family (sa)
+  #+(or darwin freebsd) (aref sa 1)
+  #-(or darwin freebsd) (get-host-order sa 0 2))
+
+(defun adopt-listener (s endpoint address fd)
+  "A listener on FD, the :use-fd option: a socket the caller already bound (and
+normally put into listening), e.g. one passed in by systemd socket activation.
+ENDPOINT names the transport, and for tcp the address family must match FD's."
+  (flet ((bad (fmt &rest args)
+           (error 'invalid-argument :errno +einval+
+                                    :message (format nil ":use-fd ~D: ~?" fd fmt args))))
+    (let* ((sa (or (local-sockaddr fd) (bad "not a socket")))
+           (family (sockaddr-family sa))
+           (raw nil) (name nil))
+      (unless (eql (and +so-type+ (getsockopt-int fd +sol-socket+ +so-type+)) +sock-stream+)
+        (bad "not a stream socket"))
+      (ecase (first address)
+        (:tcp
+         (let ((host (second address)))
+           (unless (or (eql family +af-inet+) (eql family +af-inet6+))
+             (bad "not a TCP socket"))
+           (unless (member (split-scope host) '("*" "") :test #'string=)
+             (unless (find (if (eql family +af-inet6+) 16 4)
+                           (resolve-addresses host (opt s :ipv6))
+                           :key (lambda (a) (length (car a))))
+               (bad "~A is an IPv~D socket, but ~A is not" endpoint
+                    (if (eql family +af-inet6+) 6 4) host)))
+           (setf raw (make-instance (if (eql family +af-inet6+)
+                                        'sb-bsd-sockets:inet6-socket
+                                        'sb-bsd-sockets:inet-socket)
+                                    :type :stream :protocol :tcp :descriptor fd))
+           (multiple-value-bind (bound-addr bound-port) (sb-bsd-sockets:socket-name raw)
+             (setf name (format nil "tcp://~A"
+                                (format-tcp-address bound-addr bound-port
+                                                    (nth-value 1 (split-scope host))))))))
+        (:ipc
+         (unless (eql family +af-unix+)
+           (bad "not a unix-domain socket"))
+         (let* ((end (or (position 0 sa :start 2) (length sa)))
+                (path (and (> end 2) (sb-ext:octets-to-string sa :start 2 :end end))))
+           (setf raw (make-instance 'sb-bsd-sockets:local-socket :type :stream :descriptor fd)
+                 name (if path (format nil "ipc://~A" path) endpoint)))))
+      (handler-bind ((error (lambda (c)
+                              (declare (ignore c))
+                              ;; The fd stays the caller's: never close it on a GC.
+                              (sb-ext:cancel-finalization raw))))
+        (unless (eql (and +so-acceptconn+ (getsockopt-int fd +sol-socket+ +so-acceptconn+)) 1)
+          (sb-bsd-sockets:socket-listen raw (opt s :backlog)))
+        (setf (sb-bsd-sockets:non-blocking-mode raw) t))
+      ;; No ipc path: the file belongs to whoever made the socket, so unbinding leaves it.
+      (make-instance 'listener :socket s :raw raw :name name :requested endpoint))))
+
+(defun close-listener-raw (l)
+  "Close L's socket (and remove its ipc file).  Returns NIL, or the errno of a failure."
+  (let ((path (slot-value l 'ipc-path))
+        (failed nil))
+    (handler-case (sb-bsd-sockets:socket-close (listener-raw l))
+      (error (c) (setf failed (or (os-error-errno c) (sb-alien:get-errno)))))
+    (when (and path (probe-file path))
+      (handler-case (delete-file path)
+        (error () (setf failed (or failed (sb-alien:get-errno))))))
+    failed))
 
 (defun listener-accept-loop (l)
   (let* ((raw (listener-raw l))
@@ -762,10 +881,10 @@ both are 0, only when the proxy closes the connection)."
                             (if (listener-stopping l)
                                 (sb-bsd-sockets:socket-close new)
                                 (listener-start-engine l ctx new)))))))
-        (ignore-errors (sb-bsd-sockets:socket-close raw))
-        (when (slot-value l 'ipc-path)
-          (ignore-errors (delete-file (slot-value l 'ipc-path))))
-        (socket-event s :closed fd (endpoint-name l))))))
+        (let ((errno (ignore-errors (close-listener-raw l))))
+          (if errno
+              (socket-event s :close-failed errno (endpoint-name l))
+              (socket-event s :closed fd (endpoint-name l))))))))
 
 (defun claim-connection-slot (s)
   "Count one more accepted connection on S, or return NIL if :max-connections are
@@ -821,8 +940,16 @@ already open (each costs a reader and a writer thread)."
   (dolist (e (sb-thread:with-mutex ((listener-mutex l)) (copy-list (listener-engines l))))
     (engine-stop e)))
 
+(defun bind-failure-errno (c)
+  (or (and (typep c 'zmtp-error) (zmtp-error-errno c))
+      (os-error-errno c)
+      (if (typep c 'address-in-use) +eaddrinuse+ +einval+)))
+
 (defun listen-endpoint (s endpoint address)
-  (let ((l (make-listener s endpoint address)))
+  (let ((l (handler-case (make-listener s endpoint address)
+             (error (c)
+               (socket-event s :bind-failed (bind-failure-errno c) endpoint)
+               (error c)))))
     (setf (listener-thread l)
           (context-spawn (socket-context s) "zmtp listener" (lambda () (listener-accept-loop l))))
     (register-endpoint s l)
@@ -847,7 +974,8 @@ already open (each costs a reader and a writer thread)."
     (signaler-wait (session-sig session) (lambda () (session-stopping session)) (deadline-after ms))))
 
 (defun session-run (session)
-  (let* ((s (session-socket session))
+  (let* ((*connect-endpoint* (endpoint-name session))
+         (s (session-socket session))
          (ivl (max 1 (or (opt s :reconnect-ivl) 100)))
          (backoff ivl))
     (loop until (session-stopping session)

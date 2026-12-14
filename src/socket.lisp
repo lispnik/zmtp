@@ -48,7 +48,10 @@
     :tcp-keepalive 1 :tcp-keepalive-idle 60 :tcp-keepalive-cnt 6 :tcp-keepalive-intvl 10
     ;; Transport-level options (see transport.lisp); -1 buffer sizes leave the OS default.
     :sndbuf -1 :rcvbuf -1 :tos 0 :bindtodevice nil :tcp-accept-filter nil
-    :ipc-filter-uid nil :ipc-filter-gid nil :ipc-filter-pid nil :reconnect-stop nil))
+    :ipc-filter-uid nil :ipc-filter-gid nil :ipc-filter-pid nil :reconnect-stop nil
+    ;; listen(2) backlog, TCP retransmission limit in ms (0: OS default), and an
+    ;; already-listening fd for BIND to adopt (-1: none).
+    :backlog 100 :tcp-maxrt 0 :use-fd -1))
 
 (defclass socket ()
   ((context :initarg :context :reader socket-context)

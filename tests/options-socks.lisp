@@ -286,7 +286,7 @@
              (mon (monitored req)))
         (connect req ep)
         (send req "hello")
-        (is (equal (list :connect-retried 50 ep) (first (events-until mon :connect-retried))))
+        (is (equal (list :connect-retried 50 ep) (car (last (events-until mon :connect-retried)))))
         (is (nothing-arrives rep))
         (is (wait-until (lambda () (>= (count :rejected (socks-log proxy) :key (lambda (e) (getf e :auth)))
                                        2)))
@@ -321,7 +321,7 @@
              (mon (monitored req)))
         (connect req ep)
         (send req "eventually")
-        (is (equal (list :connect-retried 50 ep) (first (events-until mon :connect-retried))))
+        (is (equal (list :connect-retried 50 ep) (car (last (events-until mon :connect-retried)))))
         (is (nothing-arrives rep))
         (is (wait-until (lambda () (>= (count 1 (socks-log proxy) :key (lambda (e) (getf e :command))) 2))))
         (setf (socks-mode proxy) :accept)
@@ -333,7 +333,7 @@
       (let* ((req (sock :req :reconnect-ivl 50 :socks-proxy (format nil "127.0.0.1:~D" port)))
              (mon (monitored req)))
         (connect req "tcp://127.0.0.1:1")
-        (is (eq :connect-retried (first (first (events-until mon :connect-retried)))))))))
+        (is (eq :connect-retried (first (car (last (events-until mon :connect-retried))))))))))
 
 (test socks-stalled-proxy-times-out
   (with-socks-server (proxy :mode :stall)
