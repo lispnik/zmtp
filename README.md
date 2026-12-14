@@ -89,8 +89,10 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
 `:invert-matching`, `:probe-router`, `:connect-routing-id`, `:zap-enforce-domain`,
 `:sndbuf :rcvbuf` (-1 = OS default), `:tos`, `:bindtodevice`, `:tcp-accept-filter`,
 `:ipc-filter-uid :ipc-filter-gid :ipc-filter-pid`, `:reconnect-stop`, `:socks-proxy
-:socks-username :socks-password`; read-only `:type :last-endpoint :rcvmore :events
-:fd`.
+:socks-username :socks-password`, `:backlog` (100), `:tcp-maxrt` (0 = OS default),
+`:use-fd` (-1), `:xpub-manual-last-value`, `:only-first-subscribe`, `:router-notify`,
+`:hello-msg`, `:disconnect-msg`, `:hiccup-msg`, `:metadata`; read-only `:type
+:last-endpoint :rcvmore :events :fd :mechanism :thread-safe :topics-count`.
 
 Two defaults differ from libzmq, because each connection here costs a reader and a writer
 thread:
@@ -126,7 +128,8 @@ thread:
   the connection, and sending to an unknown routing id signals `host-unreachable`. No
   security mechanism applies, and inproc is not supported.
 - `message-property` / `message-metadata` — the properties of the connection the last
-  received message came from: the peer's handshake metadata (`Socket-Type`, `Identity`),
+  received message came from: the peer's handshake metadata (`Socket-Type`, `Identity`,
+  any `X-` properties from its `:metadata`),
   `Peer-Address`, `User-Id` (from a ZAP handler) and any metadata the ZAP handler
   returned as its third value (an alist of `(name . value)`, or octets in the ZMTP
   metadata encoding). Names are case-insensitive.
@@ -153,6 +156,21 @@ thread:
 - `:xpub-welcome-msg` (XPUB) — sent to every subscriber as soon as its connection is
   ready, including after reconnects. As in libzmq, a SUB receives it only if it
   subscribes to a prefix of it.
+- `:xpub-manual-last-value` (XPUB) — `:xpub-manual` plus last-value caching: after the
+  application reads a subscription (and typically applies it with `subscribe`), the
+  next message it sends goes only to the peer that subscribed, so a new subscriber can
+  be sent the current value without repeating it to everyone. As in libzmq, that
+  message is sent only if the peer matches its topic (otherwise nobody gets it), and
+  setting this option sets `:xpub-manual` to the same value.
+- `:only-first-subscribe` (XPUB, XSUB; libzmq draft) — the first frame of a multipart
+  message may be a subscribe or cancel; the frames after it are plain data. On an XPUB
+  the first frame is applied (or passed up under `:xpub-manual`) and the rest come up
+  as a separate message; on an XSUB the first frame is recorded as a subscription and
+  the whole message is sent upstream. Without it, a multipart message is always data
+  (libzmq instead treats every frame as a possible subscription).
+- `:topics-count` (read-only; SUB, XSUB, PUB, XPUB; libzmq draft) — the number of
+  distinct topics subscribed: a SUB/XSUB's own, or those any peer holds on a PUB/XPUB
+  (under `:xpub-manual`, those the application applied).
 - `:xpub-verboser` (XPUB) — like `:xpub-verbose`, and every cancel is passed up too,
   including those for a departing peer's topics.
 - `:invert-matching` (PUB, XPUB, SUB, XSUB) — a publisher sends each message only to
@@ -187,6 +205,40 @@ thread:
   `:after-disconnect`. When a listed condition ends a connect attempt, the endpoint
   stops reconnecting and drops its queued messages. `:after-disconnect` is accepted for
   compatibility: `disconnect` always stops reconnection here.
+- `:router-notify` (ROUTER) — a list of `:connect` and/or `:disconnect`. Each time a peer
+  connects or disconnects, the application receives `[routing-id, ""]`; a disconnect
+  arrives after everything that peer sent and carries the id it had then. Unlike
+  libzmq, inproc peers are covered too, and a disconnect is also reported when this
+  socket drops the connection itself (`disconnect`, `unbind`, `:router-handover`).
+- `:hello-msg` (ROUTER, DEALER) — sent to the peer each time a connection is
+  established, on either side and after every reconnect, ahead of anything already
+  queued for it.
+- `:disconnect-msg` (ROUTER) — when a peer disconnects, the application receives
+  `[routing-id, disconnect-msg]` as if the peer had sent it (after the `:router-notify`
+  notification, if that is on).
+- `:hiccup-msg` (DEALER) — when a connection this socket made drops and will be
+  retried, the application receives this message as if the peer had sent it. Not
+  delivered after `disconnect`, with `:reconnect-ivl -1`, for accepted connections, or
+  over inproc (which does not reconnect). CLIENT, SERVER and PEER do not exist here,
+  so these four apply to ROUTER and DEALER only; `""` or NIL clears the three message
+  options.
+- `:metadata` — custom properties this socket sends in its handshake (READY/INITIATE,
+  and to inproc peers), as an alist, e.g. `'(("X-Service" . "billing"))`. Setting it
+  replaces the whole set (libzmq adds one `"X-name:value"` per call). Names must start
+  with `X-` and be valid ZMTP property names; anything else signals
+  `invalid-argument`. The peer reads them with `message-property`.
+- `:mechanism` (read-only) — `:null`, `:plain` or `:curve`, as the options select.
+  `:thread-safe` (read-only) is NIL for every socket type here.
+- `:backlog` — the listen(2) backlog of tcp and ipc binds. The OS may cap it (Linux:
+  `net.core.somaxconn`).
+- `:tcp-maxrt` (ms) — how long unacknowledged data may be retransmitted before the
+  connection is dropped: TCP_USER_TIMEOUT on Linux, TCP_RXT_CONNDROPTIME on macOS
+  (whole seconds, rounded up). Ignored on other systems.
+- `:use-fd` — the file descriptor of a socket already bound and listening (e.g. from
+  systemd socket activation); `bind` adopts it instead of creating one. The endpoint
+  still names the transport, and `:last-endpoint` reports the fd's real address.
+  `unbind` and `close` close the fd but leave an ipc socket's file. An fd of the wrong
+  kind makes `bind` signal `invalid-argument` and stays open.
 - `:socks-proxy` (`"host:port"`), `:socks-username`, `:socks-password` — each `tcp://`
   connect (and reconnect) goes through this SOCKS5 proxy (RFC 1928), which is asked to
   CONNECT to the endpoint before the ZMTP handshake. Host names are passed to the proxy
@@ -220,12 +272,16 @@ Monitor events:
   (zmtp:recv-event mon))            ; => :LISTENING, 7, "tcp://127.0.0.1:5555"
 ```
 
-Events emitted: `:listening :accepted :accept-failed :closed :connected :connect-retried
+Events emitted: `:listening :bind-failed :accepted :accept-failed :closed :close-failed
+:connected :connect-delayed :connect-retried
 :handshake-succeeded :handshake-failed-protocol :handshake-failed-auth
 :handshake-failed-no-detail :disconnected :monitor-stopped`. `:events` takes a list to
 filter them. The messages use libzmq's `zmq_socket_monitor` layout (a 6-byte event/value
 frame, then the endpoint), and events raised while no PAIR socket is connected to the
-monitor endpoint are dropped.
+monitor endpoint are dropped. `:connect-delayed` (value EINPROGRESS) means a TCP connect
+is under way; `:bind-failed` (value the errno) comes just before `bind` signals;
+`:close-failed` replaces `:closed` when a listener's socket or ipc file, or a
+connection's socket, cannot be closed or removed.
 
 Errors are conditions under `zmtp-error`: `again` (EAGAIN), `fsm-error`, `terminated`,
 `not-supported`, `host-unreachable`, `invalid-argument`, `address-in-use`,
@@ -364,10 +420,11 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
   `:tcp-keepalive` itself takes effect, the buffer and TOS options are ignored and
   setting an IPC filter signals `not-supported`. `:bindtodevice` and `:ipc-filter-pid`
   work on Linux and macOS only; elsewhere setting them signals `not-supported`.
+  `:tcp-maxrt` takes effect on Linux and macOS only.
 - Peers must speak ZMTP 3.x. ZMTP 1.0/2.0 (libzmq < 3.2) is not supported.
 - Not implemented: draft socket types (CLIENT/SERVER, RADIO/DISH, …).
-- `:connect-delayed`, `:bind-failed` and `:close-failed` monitor events are never emitted
-  (a failed bind signals a condition instead).
+- `:connect-delayed` is only emitted where connects are non-blocking (Linux, macOS,
+  FreeBSD). `:bind-failed` is not emitted for `inproc://`, as in libzmq.
 - Constant-time X25519 is shown, not guaranteed: Common Lisp gives no such guarantee, and
   the checks above are of SBCL's compiled code on the machines tested. The branch check
   runs on arm64 only; the call and allocation checks run everywhere. It relies on
