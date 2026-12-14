@@ -494,3 +494,42 @@ zmq_msg_gets.  libzmq without drafts cannot send its own, but still reads ours."
       (is (equalp (list (ostr "py-router") (ostr "")) (zmtp:recv-multipart router)))
       (zmtp:send-multipart router (list "py-router" "hello"))
       (is-ok peer))))
+
+;;; :hello-msg, :router-notify, :disconnect-msg
+
+(test lisp-hello-msg-to-libzmq-router
+  ;; Our DEALER's hello is the first message libzmq's ROUTER sees.
+  (with-ctx ()
+    (let* ((peer (start-peer "router-expect-hello" "bind" "lisp-dealer" "HELLO"))
+           (dealer (sock :dealer :routing-id "lisp-dealer" :hello-msg "HELLO")))
+      (zmtp:connect dealer (peer-endpoint peer))
+      (is (string= "hi" (zmtp:recv-string dealer)))
+      (is-ok peer))))
+
+(test lisp-router-notify-and-disconnect-msg-with-libzmq-dealer
+  (with-ctx ()
+    (let* ((router (sock :router :router-notify '(:connect :disconnect) :disconnect-msg "BYE"))
+           (ep (zmtp:bind router "tcp://127.0.0.1:*"))
+           (peer (start-peer "dealer-send-and-leave" ep "py")))
+      (is (equalp (list (ostr "py") (ostr "")) (zmtp:recv-multipart router)) "connect")
+      (is (equalp (list (ostr "py") (ostr "x")) (zmtp:recv-multipart router)))
+      (is (equalp (list (ostr "py") (ostr "")) (zmtp:recv-multipart router)) "disconnect")
+      (is (equalp (list (ostr "py") (ostr "BYE")) (zmtp:recv-multipart router)))
+      (is-ok peer))))
+
+(test libzmq-hello-msg-to-lisp-router
+  ;; Needs a libzmq built with the draft API (ZMQ_HELLO_MSG); skipped otherwise.
+  (with-ctx ()
+    (let* ((router (let ((r (sock :router))) (setf (zmtp:socket-option r :rcvtimeo) 3000) r))
+           (ep (zmtp:bind router "tcp://127.0.0.1:*"))
+           (peer (start-peer "dealer-hello" ep "py" "HELLO"))
+           (msg (handler-case (zmtp:recv-multipart router) (zmtp:again () nil))))
+      (cond (msg
+             (is (equalp (list (ostr "py") (ostr "HELLO")) msg))
+             (zmtp:send-multipart router (list "py" "hi"))
+             (is-ok peer))
+            (t
+             (let ((status (finish-peer peer)))
+               (if (search "SKIP" (format nil "~{~A~%~}" (peer-lines peer)))
+                   (skip "libzmq has no draft API")
+                   (fail "no hello from libzmq: ~A" status))))))))

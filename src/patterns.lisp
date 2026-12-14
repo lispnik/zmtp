@@ -330,10 +330,34 @@ depth of the trie (the length of a topic) does not matter."
 ;;; DEALER
 
 (defclass dealer-socket (socket) ())
+(defmethod xpipe-ready ((s dealer-socket) pipe) (send-hello-msg s pipe) t)
 (defmethod xsend ((s dealer-socket) msg) (and (lb-send s msg) t))
 (defmethod xrecv ((s dealer-socket)) (fq-recv s))
 (defmethod xhas-in ((s dealer-socket)) (any-readable-p s))
 (defmethod xhas-out ((s dealer-socket)) (any-writable-p s))
+
+;;; ZMQ_HELLO_MSG, ZMQ_HICCUP_MSG
+;;;
+;;; :hello-msg (ROUTER, DEALER) is sent to the peer, ahead of anything already
+;;; queued for it, each time a connection to it is established.  :hiccup-msg
+;;; (DEALER) is handed to the application, as if the peer had sent it, when a
+;;; connection this socket made drops and will be retried.
+
+(defun send-hello-msg (s pipe)
+  (let ((hello (opt s :hello-msg)))
+    (when hello
+      (mqueue-push-front (pipe-out pipe) (list hello)))))
+
+(defun deliver-hiccup-msg (s pipe)
+  "Called with S locked when the connection behind PIPE (a connect-side pipe) dropped."
+  (let ((hiccup (opt s :hiccup-msg))
+        (owner (pipe-owner pipe)))
+    (when (and hiccup
+               (eq (socket-type s) :dealer)
+               (not (pipe-terminated pipe))
+               (not (eql (opt s :reconnect-ivl) -1))
+               (not (and (typep owner 'session) (session-stopping owner))))
+      (mqueue-push (pipe-in pipe) (list hiccup) :force t))))
 
 ;;; ZMQ_PROBE_ROUTER: ROUTER, DEALER and REQ announce themselves to each new peer
 ;;; with an empty message, so a ROUTER peer learns their routing id at once.
@@ -437,7 +461,10 @@ depth of the trie (the length of a topic) does not matter."
 ;;; ROUTER
 
 (defclass router-socket (socket)
-  ((next-id :initform (random #xFFFFFFFF))))
+  ((next-id :initform (random #xFFFFFFFF))
+   ;; :router-notify: (routing-id . pipe) for peers whose first connect is still to be
+   ;; reported; those go out before anything the peer queued (see ROUTER-NOTE-READY).
+   (pending-connects :initform '())))
 
 (defun find-routable-pipe (s id)
   (find-if (lambda (p)
@@ -464,15 +491,57 @@ depth of the trie (the length of a topic) does not matter."
                ;; gets a throwaway one and is closed.
                (setf (pipe-routing-id existing) (generate-routing-id s))
                (%terminate-pipe s existing)))
-           (setf (pipe-routing-id pipe) id))
+           (router-note-ready s pipe id))
           (t
-           (setf (pipe-routing-id pipe) (generate-routing-id s))))
+           (router-note-ready s pipe (generate-routing-id s))))
     t))
 
+;;; ZMQ_ROUTER_NOTIFY and ZMQ_DISCONNECT_MSG
+;;;
+;;; Messages a ROUTER makes up for a peer ([id, ""] when it connects or
+;;; disconnects, [id, disconnect-msg] when it disconnects) travel in the peer's
+;;; inbound queue as (:local id . frames), so they keep their place among the
+;;; peer's own messages and keep the id the peer had then (a connect-side pipe
+;;; gets a new one when it reconnects).  A peer's first connect is held apart in
+;;; PENDING-CONNECTS instead, because an inproc peer can have queued messages
+;;; before the bind.
+
+(defun router-local-p (s)
+  "Whether S is a ROUTER proper (not a STREAM, which has its own notifications)."
+  (eq (socket-type s) :router))
+
+(defun router-note-ready (s pipe id)
+  "Give PIPE its routing ID; with :router-notify :connect, queue [ID, \"\"]."
+  (let ((first-time (null (pipe-routing-id pipe))))
+    (setf (pipe-routing-id pipe) id)
+    (when (router-local-p s)
+      (send-hello-msg s pipe)
+      (when (member :connect (opt s :router-notify))
+        (if first-time
+            (with-slots (pending-connects) s
+              (setf pending-connects (nconc pending-connects (list (cons id pipe)))))
+            (mqueue-push (pipe-in pipe) (list :local id +empty-frame+) :force t))))))
+
+(defmethod xpipe-lost ((s router-socket) pipe)
+  (when (router-local-p s)
+    (let ((id (or (pipe-routing-id pipe) +empty-frame+)))
+      (when (member :disconnect (opt s :router-notify))
+        (mqueue-push (pipe-in pipe) (list :local id +empty-frame+) :force t))
+      (let ((msg (opt s :disconnect-msg)))
+        (when msg
+          (mqueue-push (pipe-in pipe) (list :local id msg) :force t))))))
+
 (defmethod xrecv ((s router-socket))
+  (with-slots (pending-connects) s
+    (when pending-connects
+      (destructuring-bind (id . pipe) (pop pending-connects)
+        (setf (socket-last-recv-pipe s) pipe)
+        (return-from xrecv (list id +empty-frame+)))))
   (multiple-value-bind (msg p) (fq-recv s)
     (when msg
-      (cons (or (pipe-routing-id p) +empty-frame+) msg))))
+      (if (eq (first msg) :local)
+          (rest msg)
+          (cons (or (pipe-routing-id p) +empty-frame+) msg)))))
 
 (defmethod xsend ((s router-socket) msg)
   (let* ((id (first msg))
@@ -507,7 +576,8 @@ The option applies to one connect only, so it is cleared."
       (remhash :connect-routing-id (socket-options s))
       id)))
 
-(defmethod xhas-in ((s router-socket)) (any-readable-p s))
+(defmethod xhas-in ((s router-socket))
+  (or (and (slot-value s 'pending-connects) t) (any-readable-p s)))
 (defmethod xhas-out ((s router-socket)) t)
 
 ;;; STREAM

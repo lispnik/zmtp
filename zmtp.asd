@@ -41,6 +41,7 @@
                              (:file "options-metadata")
                              (:file "options-pubsub")
                              (:file "options-routing")
+                             (:file "options-notify")
                              (:file "options-socks")
                              (:file "options-transport"))))
   :perform (test-op (o c)

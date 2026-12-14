@@ -363,6 +363,39 @@ try:
             fail("unexpected %r" % msg)
         out("OK connect-rid")
 
+    elif SCENARIO == "router-expect-hello":
+        # A ROUTER whose first message must be [ARGS[0], ARGS[1]] (the peer's
+        # ZMQ_HELLO_MSG); replies [routing-id, "hi"].
+        s = make(zmq.ROUTER)
+        attach(s)
+        msg = s.recv_multipart()
+        out("GOT", [m.hex() for m in msg])
+        if msg != [ARGS[0].encode(), ARGS[1].encode()]:
+            fail("expected a hello %r, got %r" % (ARGS, msg))
+        s.send_multipart([msg[0], b"hi"])
+        out("OK hello")
+
+    elif SCENARIO == "dealer-hello":
+        # libzmq DEALER with ZMQ_HELLO_MSG ARGS[1] (a draft option), routing id
+        # ARGS[0]; expects "hi" back.
+        if not zmq.has("draft"):
+            out("SKIP libzmq without draft API")
+            sys.exit(0)
+        s = make(zmq.DEALER, ROUTING_ID=ARGS[0].encode(), HELLO_MSG=ARGS[1].encode())
+        attach(s)
+        if s.recv() != b"hi":
+            fail("no reply to the hello")
+        out("OK dealer-hello")
+
+    elif SCENARIO == "dealer-send-and-leave":
+        # DEALER (routing id ARGS[0]) sends "x" and closes.
+        s = make(zmq.DEALER, ROUTING_ID=ARGS[0].encode())
+        attach(s)
+        s.send(b"x")
+        time.sleep(0.3)
+        s.close()
+        out("OK send-and-leave")
+
     else:
         fail("unknown scenario " + SCENARIO)
 except zmq.Again:
