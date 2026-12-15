@@ -61,6 +61,34 @@
              (unless (uiop:symbol-call :fiveam :run! :zmtp-interop)
                (error "zmtp interop tests failed"))))
 
+(asdf:defsystem "zmtp/examples"
+  :description "Self-contained examples that teach the library one feature at a time.
+Load it and call e.g. (zmtp-examples:hello-world), or (zmtp-examples:run-all)."
+  :depends-on ("zmtp" "sb-posix")
+  :serial t
+  :components ((:module "examples"
+                :serial t
+                :components ((:file "package")
+                             (:file "01-hello-world")
+                             (:file "02-pub-sub")
+                             (:file "03-pipeline")
+                             (:file "04-router-dealer")
+                             (:file "05-broker")
+                             (:file "06-polling")
+                             (:file "07-pair-signaling")
+                             (:file "08-curve-security")
+                             (:file "09-plain-and-zap")
+                             (:file "10-monitoring")
+                             (:file "11-pubsub-proxy")
+                             (:file "12-last-value-cache")
+                             (:file "13-stream-http")
+                             (:file "14-lazy-pirate")
+                             (:file "15-event-loop")
+                             (:file "16-metadata-and-notifications"))))
+  :perform (test-op (o c)
+             (unless (uiop:symbol-call :zmtp-examples :run-all)
+               (error "zmtp examples failed"))))
+
 (asdf:defsystem "zmtp/fuzz"
   :description "Fuzzers: X25519 against bignum references and Ironclad, the wire format,
 Z85, NaCl boxes and handshakes (fuzz-protocol), and the subscription trie, queues, live

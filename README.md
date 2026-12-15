@@ -58,6 +58,38 @@ CURVE, with a ZAP hook on the server's context:
           (print (zmtp:recv-multipart server)))))))   ; (routing-id #(115 101 ...))
 ```
 
+## Examples
+
+The `zmtp/examples` system is a set of small, self-contained programs that each
+teach one part of the library, with comments explaining what happens and why.
+Each file in `examples/` defines one function; run one from the REPL, or all of
+them with `run-all` (CI runs them too):
+
+```lisp
+(asdf:load-system "zmtp/examples")
+(zmtp-examples:hello-world)
+(zmtp-examples:run-all)
+```
+
+| Function | File | Shows |
+|---|---|---|
+| `hello-world` | `01-hello-world.lisp` | REQ/REP, contexts, bind/connect, ephemeral ports |
+| `pub-sub` | `02-pub-sub.lisp` | PUB/SUB, topic prefixes, multipart messages, receive timeouts, the slow-joiner effect |
+| `pipeline` | `03-pipeline.lisp` | PUSH/PULL fan-out and fan-in over inproc |
+| `router-dealer` | `04-router-dealer.lisp` | ROUTER/DEALER, routing ids, asynchronous replies |
+| `broker` | `05-broker.lisp` | a REQ → ROUTER/DEALER → REP broker with `proxy`; shutting down with `context-term` |
+| `polling` | `06-polling.lisp` | `poll` over several sockets with a timeout; `:linger` |
+| `pair-signaling` | `07-pair-signaling.lisp` | PAIR over inproc to coordinate threads; connect before bind |
+| `curve-security` | `08-curve-security.lisp` | CURVE keys, encryption, a Lisp ZAP handler, `User-Id` |
+| `plain-and-zap` | `09-plain-and-zap.lisp` | PLAIN passwords checked by a ZAP socket at `inproc://zeromq.zap.01` |
+| `monitoring` | `10-monitoring.lisp` | `socket-monitor` and `recv-event`: connects, retries, handshakes, disconnects |
+| `pubsub-proxy` | `11-pubsub-proxy.lisp` | an XSUB/XPUB forwarder with a capture socket and a steerable control socket |
+| `last-value-cache` | `12-last-value-cache.lisp` | XPUB subscription messages and `:xpub-manual-last-value` |
+| `stream-http` | `13-stream-http.lisp` | a STREAM socket serving HTTP to a plain TCP client |
+| `lazy-pirate` | `14-lazy-pirate.lisp` | reliable request/reply with `:rcvtimeo`, `:req-relaxed` and `:req-correlate` |
+| `event-loop` | `15-event-loop.lisp` | `poll` on raw file descriptors, and `:fd` inside SBCL's SERVE-EVENT |
+| `metadata-and-notifications` | `16-metadata-and-notifications.lisp` | `:metadata`, `message-property`, `:router-notify`, `:hello-msg`, `:disconnect-msg` |
+
 ## API
 
 | Function | Notes |

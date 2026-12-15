@@ -36,3 +36,9 @@ jobs:
           sbcl --non-interactive --load ~/quicklisp/setup.lisp \
                --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
                --eval '(asdf:test-system "zmtp/interop")'
+
+      - name: Examples
+        run: |
+          sbcl --non-interactive --load ~/quicklisp/setup.lisp \
+               --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
+               --eval '(asdf:test-system "zmtp/examples")'
