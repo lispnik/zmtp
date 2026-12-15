@@ -313,3 +313,11 @@ With no match the second value is NIL, telling an unknown name from a missing on
     (values (and entry
                  (let ((v (cdr entry))) (if (functionp v) (and (funcall v) t) v)))
             (and entry t))))
+
+(defun capabilities (&key all)
+  "The capability names HAS reports as supported, as keywords.  With ALL, every
+known name instead, as (name . supported-p) pairs."
+  (loop for (name) in *capabilities*
+        for supported = (has name)
+        if all collect (cons name supported)
+        else if supported collect name))

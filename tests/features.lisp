@@ -835,3 +835,14 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
   #+(or linux darwin)
   (progn (is (eq t (zmtp:has :tcp-maxrt)))
          (is (eq t (zmtp:has :nonblocking-connect)))))
+
+(test capabilities-lists-what-has-reports
+  (let ((supported (zmtp:capabilities))
+        (all (zmtp:capabilities :all t)))
+    (is (member :curve supported))
+    (is (member :ipc supported))
+    (is (not (member :draft supported)))
+    (is (every (lambda (c) (eq t (zmtp:has c))) supported))
+    (is (equal '(:draft . nil) (assoc :draft all)))
+    (is (every (lambda (e) (eq (cdr e) (zmtp:has (car e)))) all))
+    (is (equal supported (loop for (n . s) in all when s collect n)))))
