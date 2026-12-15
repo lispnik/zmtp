@@ -846,3 +846,9 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
     (is (equal '(:draft . nil) (assoc :draft all)))
     (is (every (lambda (e) (eq (cdr e) (zmtp:has (car e)))) all))
     (is (equal supported (loop for (n . s) in all when s collect n)))))
+
+(test capabilities-lists-each-name-once
+  (let ((zmtp::*capabilities* (cons '(:draft . t) zmtp::*capabilities*)))
+    (let ((all (zmtp:capabilities :all t)))
+      (is (= 1 (count :draft all :key #'car)))
+      (is (equal '(:draft . t) (assoc :draft all)) "the first entry wins, as in HAS"))))

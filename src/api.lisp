@@ -304,10 +304,11 @@ when stopped through CONTROL, else NIL."
 (defun has (capability)
   "Whether this build supports CAPABILITY, like libzmq's zmq_has.  CAPABILITY is a
 keyword or string, case-insensitive: libzmq's names (\"ipc\", \"curve\", \"draft\",
-\"pgm\", \"tipc\", \"norm\", \"vmci\", \"gssapi\") plus :plain, :stream, :socks,
+\"pgm\", \"tipc\", \"norm\", \"vmci\", \"gssapi\", \"ws\", \"wss\") plus :plain, :stream, :socks,
 :nonblocking-connect, :ipv6-scope, :tcp-keepalive-tuning, :tcp-maxrt, :bindtodevice,
 :ipc-filter and :ipc-filter-pid, which depend on the OS.  Unknown names give NIL.
-With no match the second value is NIL, telling an unknown name from a missing one."
+With no match the second value is NIL, telling an unknown name from a missing one.
+(capabilities :all t) lists every known name."
   (let ((entry (find (string capability) *capabilities*
                      :key (lambda (e) (symbol-name (car e))) :test #'string-equal)))
     (values (and entry
@@ -317,7 +318,8 @@ With no match the second value is NIL, telling an unknown name from a missing on
 (defun capabilities (&key all)
   "The capability names HAS reports as supported, as keywords.  With ALL, every
 known name instead, as (name . supported-p) pairs."
-  (loop for (name) in *capabilities*
+  ;; Each name once, as HAS sees it (the first entry wins).
+  (loop for name in (remove-duplicates (mapcar #'car *capabilities*) :from-end t)
         for supported = (has name)
         if all collect (cons name supported)
         else if supported collect name))
