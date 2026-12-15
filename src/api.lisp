@@ -283,3 +283,33 @@ when stopped through CONTROL, else NIL."
                       (t
                        (forward-message backend frontend capture stats :backend-in :frontend-out)))))))
       ((or terminated socket-closed) () nil))))
+
+;;; Capabilities (zmq_has)
+
+(defparameter *capabilities*
+  `(;; libzmq's zmq_has names
+    (:ipc . t) (:curve . t) (:draft . nil) (:pgm . nil) (:tipc . nil) (:norm . nil)
+    (:vmci . nil) (:gssapi . nil) (:ws . nil) (:wss . nil)
+    ;; this library's own, some of which depend on the OS
+    (:plain . t) (:stream . t) (:socks . t)
+    (:nonblocking-connect . ,#'raw-calls-supported-p)
+    (:ipv6-scope . ,#'raw-calls-supported-p)
+    (:tcp-keepalive-tuning . ,(lambda () (and +tcp-keepalive-options+ t)))
+    (:tcp-maxrt . ,(lambda () (and +tcp-maxrt-option+ t)))
+    (:bindtodevice . ,#'bindtodevice-supported-p)
+    (:ipc-filter . ,#'ipc-credentials-supported-p)
+    (:ipc-filter-pid . ,#'ipc-pid-supported-p))
+  "Capability name -> T, NIL or a function of no arguments that decides.")
+
+(defun has (capability)
+  "Whether this build supports CAPABILITY, like libzmq's zmq_has.  CAPABILITY is a
+keyword or string, case-insensitive: libzmq's names (\"ipc\", \"curve\", \"draft\",
+\"pgm\", \"tipc\", \"norm\", \"vmci\", \"gssapi\") plus :plain, :stream, :socks,
+:nonblocking-connect, :ipv6-scope, :tcp-keepalive-tuning, :tcp-maxrt, :bindtodevice,
+:ipc-filter and :ipc-filter-pid, which depend on the OS.  Unknown names give NIL.
+With no match the second value is NIL, telling an unknown name from a missing one."
+  (let ((entry (find (string capability) *capabilities*
+                     :key (lambda (e) (symbol-name (car e))) :test #'string-equal)))
+    (values (and entry
+                 (let ((v (cdr entry))) (if (functionp v) (and (funcall v) t) v)))
+            (and entry t))))

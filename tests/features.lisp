@@ -815,3 +815,23 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
         (send steer "TERMINATE")
         (sb-thread:join-thread thread :timeout 3)
         (is (eq :terminated result))))))
+
+;;; Capabilities
+
+(test has-reports-capabilities
+  (is (eq t (zmtp:has :curve)))
+  (is (eq t (zmtp:has "IPC")) "strings, any case")
+  (is (eq t (zmtp:has "curve")))
+  (dolist (c '(:draft :pgm :tipc :norm :vmci :gssapi "ws"))
+    (multiple-value-bind (v known) (zmtp:has c)
+      (is (null v) "~S is not supported" c)
+      (is (eq t known) "~S is a known name" c)))
+  (multiple-value-bind (v known) (zmtp:has :no-such-thing)
+    (is (null v))
+    (is (null known) "unknown names are told apart"))
+  ;; The OS-dependent ones agree with what the transport code uses.
+  (is (eq (and (zmtp::bindtodevice-supported-p) t) (zmtp:has :bindtodevice)))
+  (is (eq (and (zmtp::ipc-pid-supported-p) t) (zmtp:has :ipc-filter-pid)))
+  #+(or linux darwin)
+  (progn (is (eq t (zmtp:has :tcp-maxrt)))
+         (is (eq t (zmtp:has :nonblocking-connect)))))

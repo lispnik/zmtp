@@ -75,6 +75,7 @@ CURVE, with a ZAP hook on the server's context:
 | `proxy frontend backend &key capture control` | runs until context termination, or until `TERMINATE` arrives on `control` (returns `:terminated`); see below |
 | `socket-monitor s endpoint &key events`, `recv-event monitor` → `(values event value endpoint)` | connection events on an `inproc://` endpoint; see below |
 | `curve-keypair`, `curve-public`, `z85-encode`, `z85-decode` | |
+| `has capability` → boolean | like `zmq_has`: `(zmtp:has :curve)` → T, `(zmtp:has "draft")` → NIL. Also OS-dependent features: `:bindtodevice`, `:ipc-filter`, `:ipc-filter-pid`, `:tcp-maxrt`, `:tcp-keepalive-tuning`, `:nonblocking-connect`, `:ipv6-scope`. A second value NIL means the name is unknown |
 
 Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` (-1),
 `:rcvtimeo :sndtimeo` (-1), `:routing-id`, `:reconnect-ivl` (100; -1 disables),
