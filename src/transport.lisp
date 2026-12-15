@@ -928,15 +928,20 @@ already open (each costs a reader and a writer thread)."
                        (sb-thread:with-mutex ((listener-mutex l))
                          (setf (listener-engines l) (delete e (listener-engines l)))))))))
 
-(defmethod endpoint-stop ((l listener))
+(defmethod endpoint-stop-accepting ((l listener))
+  "Stop accepting and close the listening socket (freeing its port or ipc file), but
+leave the connections already accepted running."
   (setf (listener-stopping l) t)
   (let ((thread (listener-thread l)))
-    (when thread
+    (when (and thread (not (eq thread sb-thread:*current-thread*)))
       (ignore-errors
        (sb-thread:interrupt-thread thread (lambda ()
                                             (when (listener-waiting l)
                                               (throw 'listener-stop nil)))))
-      (sb-thread:join-thread thread :default nil :timeout 6)))
+      (sb-thread:join-thread thread :default nil :timeout 6))))
+
+(defmethod endpoint-stop ((l listener))
+  (endpoint-stop-accepting l)
   (dolist (e (sb-thread:with-mutex ((listener-mutex l)) (copy-list (listener-engines l))))
     (engine-stop e)))
 

@@ -563,6 +563,25 @@
       (let ((b (sock :pull)))
         (is (string= "inproc://reused" (bind b "inproc://reused")))))))
 
+(test a-lingering-socket-frees-its-port-and-ipc-file-at-once
+  (dolist (transport '(:tcp :ipc))
+    (with-ctx ()
+      (let* ((pull (sock :pull :rcvhwm 1))
+             (push (make-socket *ctx* :push :linger -1 :sndhwm 0))
+             (ep (bind push (fresh-endpoint transport))))
+        (connect pull ep)
+        (send push "warmup")
+        (is (string= "warmup" (recv-string pull)))
+        ;; The puller reads nothing more, so PUSH keeps lingering after CLOSE.
+        (let ((big (make-array 100000 :element-type '(unsigned-byte 8) :initial-element 7)))
+          (dotimes (i 50) (send push big)))
+        (is (close-returns-quickly-p push))
+        (let ((again (sock :push)))
+          (is (string= ep (bind again ep))
+              "~A: the endpoint can be bound again while the old socket lingers" transport))
+        ;; The old connection is still alive: the puller can read what was queued.
+        (is (typep (recv pull) '(simple-array (unsigned-byte 8) (*))))))))
+
 (test context-term-gives-up-on-a-stuck-linger
   (let* ((ctx (make-context))
          (pull (make-socket ctx :pull :linger 0 :rcvhwm 1))

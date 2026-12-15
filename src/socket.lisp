@@ -366,6 +366,12 @@ string, or NIL; like zmq_msg_gets.  See MESSAGE-METADATA."
 
 (defgeneric endpoint-name (endpoint))
 
+(defgeneric endpoint-stop-accepting (endpoint)
+  (:documentation "Stop taking new connections (closing a listening socket) while
+leaving established ones alone.  CLOSE calls this at once and ENDPOINT-STOP only
+when lingering is over.")
+  (:method (endpoint) (declare (ignore endpoint)) nil))
+
 ;;; Close
 
 (defgeneric owner-shares-queues-p (owner)
@@ -399,8 +405,10 @@ already the peer's and stay readable.  CONTEXT-TERM waits for lingering sockets
       (setf (socket-closed-p s) t
             flushed (or (eql linger 0) (socket-flushed-p s)))
       (notify (socket-sig s)))
-    ;; Release inproc names now, as libzmq does, so they can be bound again while
-    ;; the socket lingers.
+    ;; Release listening ports, ipc files and inproc names now, as libzmq does, so
+    ;; they can be bound again while the socket lingers.
+    (dolist (ep (with-socket-lock (s) (copy-list (socket-endpoints s))))
+      (with-ignored-errors ("endpoint-stop-accepting") (endpoint-stop-accepting ep)))
     (let ((ctx (socket-context s)))
       (sb-thread:with-mutex ((context-mutex ctx))
         (maphash (lambda (k v) (when (eq v s) (remhash k (context-inproc-binds ctx))))
