@@ -91,7 +91,11 @@
       (error 'protocol-error :message (format nil "Frame of ~D octets exceeds maximum ~D" size max-size)))
     (when (> size array-dimension-limit)
       (error 'protocol-error :message "Frame too large"))
-    (values (read-frame-body reader size)
+    ;; Within an explicit MAX-SIZE (:maxmsgsize), the peer may make us allocate the
+    ;; declared size, so read it in one piece without joining chunks.
+    (values (if (and max-size (<= size max-size))
+                (if (zerop size) (make-octets 0) (funcall reader size))
+                (read-frame-body reader size))
             (logtest flags +flag-more+)
             (logtest flags +flag-command+))))
 
@@ -100,7 +104,8 @@
 (defun read-frame-body (reader size)
   "Read SIZE octets.  A large frame is read in chunks and only then assembled, so
 memory grows with the data that actually arrives, not with the size a peer
-declares: a header claiming a terabyte costs nothing until the bytes come."
+declares: a header claiming a terabyte costs nothing until the bytes come.  (The
+assembly is one extra copy; READ-FRAME skips it for frames within :maxmsgsize.)"
   (if (<= size +frame-chunk-size+)
       (if (zerop size) (make-octets 0) (funcall reader size))
       (let ((chunks (loop for pos from 0 below size by +frame-chunk-size+

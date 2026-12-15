@@ -98,7 +98,7 @@ them with `run-all` (CI runs them too):
 | `make-socket ctx type &rest options`, `close s &key linger`, `with-socket` | types: `:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull :stream`. Like `zmq_close`, `close` returns at once: messages queued for tcp/ipc peers are sent in the background for up to `:linger` ms (-1 = while the peer stays connected), inproc ones stay readable by the peer, and `context-term` waits for lingering sockets up to its `:timeout`. Listening ports, ipc files and inproc names are released at once, so they can be bound again while the old socket lingers |
 | `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `tcp://[::1]:port`, `tcp://[fe80::1%en0]:port`, `ipc:///path`, `inproc://name` |
 | `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background, trying each address of a host name in turn |
-| `send s data &key more dontwait`, `recv s &key dontwait` → `(values octets more-p)` | data: octet vector, string (UTF-8) or NIL |
+| `send s data &key more dontwait`, `recv s &key dontwait` → `(values octets more-p)` | data: octet vector, string (UTF-8) or NIL. Octet vectors are not copied (zero-copy): don't modify one after sending it. Over inproc the receivers get that same array, shared by every subscriber of a PUB, so treat received arrays as read-only there |
 | `send-multipart`, `recv-multipart`, `recv-string` | |
 | `message-property s name` → string or NIL, `message-metadata s` → alist | properties of the message last received on `s` (like `zmq_msg_gets`); see below |
 | `subscribe`, `unsubscribe` | SUB/XSUB |
@@ -352,6 +352,13 @@ z85        RFC 32
 - A frame larger than 1 MiB is read in 1 MiB chunks and assembled at the end, so memory
   grows with the data that arrives, not with the size a peer declares in the frame
   header. (`:maxmsgsize` still bounds what an honest-looking peer can make us hold.)
+  Assembling costs one extra copy, so a frame within an explicit `:maxmsgsize` is read
+  in one piece instead: the limit already says how much a peer may make us allocate.
+- Copies: SEND keeps the caller's octet vector (one array can sit in many peers'
+  queues), the engine writes it to the kernel through SBCL's stream buffer, and the
+  receiver gets one freshly allocated array per frame. Bypassing the stream buffers
+  with direct read(2)/write(2) into the final arrays was tried and measured no faster
+  (`bench/large.lisp`): kernel copies, allocation and GC dominate.
 - X25519 uses 5 limbs of 51 bits, a Montgomery ladder of a fixed 255 steps, and swaps
   done with a mask. Limb products are 128 bits: the low word is a modular multiply and
   the high word comes from `sb-kernel:%multiply-high`, which SBCL compiles inline to one
@@ -433,8 +440,8 @@ z85        RFC 32
     peers (garbage, oversized frame headers, huge subscriptions, slow and abrupt
     disconnects), with the crash cases run in a child SBCL with a small heap
 
-Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
-`bench/pubsub.lisp`; they vary a good deal between runs):
+Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
+`bench/pubsub.lisp` and `bench/large.lisp`; they vary a good deal between runs):
 
 | | |
 |---|---|
@@ -442,6 +449,7 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp` and
 | PUSH→PULL over TCP, CURVE | about 310k msg/s for 16-byte messages, about 110 MB/s for 4 KB messages |
 | Connect to first message over TCP | about 0.3 ms without security, about 1.3 ms with CURVE (12 X25519 operations) |
 | PUB to subscribers on distinct topics | about 540k msg/s with 500 subscribers, 140k with 2,000 |
+| PUSH→PULL over TCP, large messages | 2.5 to 8 GB/s for 64 KB to 16 MB messages (noisy); 16 MB frames allocate half as much with `:maxmsgsize` set |
 
 ## Limitations
 

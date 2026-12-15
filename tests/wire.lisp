@@ -138,3 +138,18 @@ bytes one READ at a time like a slow socket would."
       (is (equalp body got))
       (is-true more)
       (is-false command))))
+
+(test read-frame-reads-in-one-piece-within-max-size
+  ;; Under an explicit size limit the body is read with one request, so it is not
+  ;; assembled from chunks (an extra copy); beyond it, chunking still applies.
+  (let* ((body (let ((v (make-array (+ (* 3 1024 1024) 5) :element-type '(unsigned-byte 8))))
+                 (dotimes (i (length v) v) (setf (aref v i) (mod (* i 7) 253)))))
+         (wire (zmtp::encode-frame body)))
+    (flet ((read-with (max-size)
+             (let* ((requests '())
+                    (inner (zmtp::vector-reader wire))
+                    (reader (lambda (n) (push n requests) (funcall inner n))))
+               (is (equalp body (zmtp::read-frame reader :max-size max-size)))
+               (reduce #'max requests))))
+      (is (= (length body) (read-with (* 4 1024 1024))) "within the limit: one read")
+      (is (<= (read-with nil) (* 1024 1024)) "no limit: bounded chunks"))))
