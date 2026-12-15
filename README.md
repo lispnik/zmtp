@@ -78,7 +78,7 @@ them with `run-all` (CI runs them too):
 | `pipeline` | `03-pipeline.lisp` | PUSH/PULL fan-out and fan-in over inproc |
 | `router-dealer` | `04-router-dealer.lisp` | ROUTER/DEALER, routing ids, asynchronous replies |
 | `broker` | `05-broker.lisp` | a REQ → ROUTER/DEALER → REP broker with `proxy`; shutting down with `context-term` |
-| `polling` | `06-polling.lisp` | `poll` over several sockets with a timeout; `:linger` |
+| `polling` | `06-polling.lisp` | `poll` over several sockets with a timeout |
 | `pair-signaling` | `07-pair-signaling.lisp` | PAIR over inproc to coordinate threads; connect before bind |
 | `curve-security` | `08-curve-security.lisp` | CURVE keys, encryption, a Lisp ZAP handler, `User-Id` |
 | `plain-and-zap` | `09-plain-and-zap.lisp` | PLAIN passwords checked by a ZAP socket at `inproc://zeromq.zap.01` |
@@ -95,7 +95,7 @@ them with `run-all` (CI runs them too):
 | Function | Notes |
 |---|---|
 | `make-context &key zap-handler`, `context-term`, `with-context` | `context-term` wakes blocked calls (`terminated`), closes sockets, joins threads |
-| `make-socket ctx type &rest options`, `close s &key linger`, `with-socket` | types: `:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull :stream` |
+| `make-socket ctx type &rest options`, `close s &key linger`, `with-socket` | types: `:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull :stream`. Like `zmq_close`, `close` returns at once: messages queued for tcp/ipc peers are sent in the background for up to `:linger` ms (-1 = while the peer stays connected), inproc ones stay readable by the peer, and `context-term` waits for lingering sockets up to its `:timeout` |
 | `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `tcp://[::1]:port`, `tcp://[fe80::1%en0]:port`, `ipc:///path`, `inproc://name` |
 | `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background, trying each address of a host name in turn |
 | `send s data &key more dontwait`, `recv s &key dontwait` → `(values octets more-p)` | data: octet vector, string (UTF-8) or NIL |

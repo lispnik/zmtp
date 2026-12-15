@@ -4,6 +4,9 @@
 ;;;; them is ready (or a timeout passes) and says which.  Each item is a socket
 ;;;; followed by the events you care about: :pollin (a message can be received)
 ;;;; and/or :pollout (a message can be sent without blocking).
+;;;;
+;;;; This example stops at QUIT and leaves one update unread.  That is fine: CLOSE
+;;;; returns at once, whatever is still queued.
 
 (in-package #:zmtp-examples)
 
@@ -12,10 +15,7 @@
     (zmtp:with-socket (commands ctx :pull)
       (zmtp:with-socket (updates ctx :sub)
         (zmtp:with-socket (command-sender ctx :push)
-          ;; :linger 0: when closed, drop anything still queued.  We stop at QUIT,
-          ;; possibly leaving an update unread, and with the default (:linger -1)
-          ;; CLOSE would wait for the subscriber to read it.
-          (zmtp:with-socket (publisher ctx :pub :linger 0)
+          (zmtp:with-socket (publisher ctx :pub)
             (zmtp:bind commands "inproc://commands")
             (zmtp:bind publisher "inproc://updates")
             (zmtp:connect command-sender "inproc://commands")

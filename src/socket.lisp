@@ -368,46 +368,77 @@ string, or NIL; like zmq_msg_gets.  See MESSAGE-METADATA."
 
 ;;; Close
 
+(defgeneric owner-shares-queues-p (owner)
+  (:documentation "True if a pipe owned by OWNER shares its queues with the peer socket
+(inproc), so a queued message is already the peer's and needs no flushing.")
+  (:method (owner) (declare (ignore owner)) nil))
+
+(defun socket-flushed-p (s)
+  "With S's lock held: has every connected tcp/ipc pipe handed over what is queued?"
+  (every (lambda (p)
+           (or (pipe-terminated p) (not (pipe-connected p))
+               (owner-shares-queues-p (pipe-owner p))
+               (and (mqueue-empty-p (pipe-out p))
+                    (zerop (pipe-in-flight p)))))
+         (socket-pipes s)))
+
 (defun close (s &key (linger nil linger-p))
-  "Close S.  Outbound messages already queued to connected peers are flushed for up to
-LINGER ms (default: the :linger option; -1 waits as long as those peers stay connected)."
-  (let ((endpoints nil)
-        (linger (if linger-p linger (opt s :linger))))
+  "Close S.  Like zmq_close this returns at once: S can no longer be used, and
+messages already queued for connected tcp/ipc peers are still sent in the
+background for up to LINGER ms (default: the :linger option; -1 = for as long as
+those peers stay connected; 0 = discard them).  Messages queued over inproc are
+already the peer's and stay readable.  CONTEXT-TERM waits for lingering sockets
+(up to its :timeout)."
+  (let ((linger (if linger-p linger (opt s :linger)))
+        (flushed nil))
     (with-socket-lock (s)
       (when (socket-closed-p s)
         (return-from close nil))
-      ;; Flush: wait until every connected pipe's outbound queue is empty.
-      (unless (eql linger 0)
-        (signaler-wait (socket-sig s)
-                       (lambda ()
-                         (every (lambda (p)
-                                  (or (pipe-terminated p) (not (pipe-connected p))
-                                      (and (mqueue-empty-p (pipe-out p))
-                                           (zerop (pipe-in-flight p)))))
-                                (socket-pipes s)))
-                       (deadline-after linger)))
+      ;; From here on SEND, RECV, BIND, ... signal SOCKET-CLOSED, blocked calls wake
+      ;; up, and no new peer is attached; existing connections keep running.
       (setf (socket-closed-p s) t
-            endpoints (socket-endpoints s)
-            (socket-endpoints s) '())
+            flushed (or (eql linger 0) (socket-flushed-p s)))
       (notify (socket-sig s)))
-    (dolist (ep endpoints)
-      (with-ignored-errors ("endpoint-stop") (endpoint-stop ep)))
-    (with-socket-lock (s)
-      (dolist (p (socket-pipes s))
-        (setf (pipe-terminated p) t))
-      (setf (socket-pipes s) '()))
-    (with-ignored-errors ("monitor stop") (stop-socket-monitor s))
-    (let ((w (with-socket-lock (s)
-               (prog1 (socket-wakeup s)
-                 (setf (signaler-wakeup (socket-sig s)) nil
-                       (socket-wakeup s) nil)))))
-      (when w (wakeup-close w)))
+    ;; Release inproc names now, as libzmq does, so they can be bound again while
+    ;; the socket lingers.
     (let ((ctx (socket-context s)))
       (sb-thread:with-mutex ((context-mutex ctx))
-        (setf (context-sockets ctx) (delete s (context-sockets ctx)))
         (maphash (lambda (k v) (when (eq v s) (remhash k (context-inproc-binds ctx))))
                  (context-inproc-binds ctx))))
+    (if flushed
+        (finish-close s)
+        (context-spawn (socket-context s) "linger"
+                       (lambda ()
+                         (unwind-protect
+                              (with-socket-lock (s)
+                                (signaler-wait (socket-sig s)
+                                               (lambda () (socket-flushed-p s))
+                                               (deadline-after linger)))
+                           (finish-close s)))))
     t))
+
+(defun finish-close (s)
+  "Tear down closed socket S: stop its endpoints and drop its pipes."
+  (let ((endpoints (with-socket-lock (s)
+                     (prog1 (socket-endpoints s)
+                       (setf (socket-endpoints s) '())))))
+    (dolist (ep endpoints)
+      (with-ignored-errors ("endpoint-stop") (endpoint-stop ep))))
+  (with-socket-lock (s)
+    (dolist (p (socket-pipes s))
+      (setf (pipe-terminated p) t))
+    (setf (socket-pipes s) '()))
+  (with-ignored-errors ("monitor stop") (stop-socket-monitor s))
+  (let ((w (with-socket-lock (s)
+             (prog1 (socket-wakeup s)
+               (setf (signaler-wakeup (socket-sig s)) nil
+                     (socket-wakeup s) nil)))))
+    (when w (wakeup-close w)))
+  (let ((ctx (socket-context s)))
+    (sb-thread:with-mutex ((context-mutex ctx))
+      (setf (context-sockets ctx) (delete s (context-sockets ctx)))
+      (maphash (lambda (k v) (when (eq v s) (remhash k (context-inproc-binds ctx))))
+               (context-inproc-binds ctx)))))
 
 (defmacro with-socket ((var context type &rest options) &body body)
   `(let ((,var (make-socket ,context ,type ,@options)))
@@ -418,7 +449,8 @@ LINGER ms (default: the :linger option; -1 waits as long as those peers stay con
 
 (defun context-term (ctx &key (timeout 5000))
   "Terminate CTX: blocking calls on its sockets signal TERMINATED, all sockets are
-closed (honouring linger) and background threads are joined for up to TIMEOUT ms."
+closed, and background threads, including those still sending a closed socket's
+queued messages (see CLOSE and :linger), are joined for up to TIMEOUT ms."
   (let (sockets)
     (sb-thread:with-mutex ((context-mutex ctx))
       (setf (context-terminated ctx) t

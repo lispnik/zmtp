@@ -521,6 +521,65 @@
       (close push)
       (is (= 200 (loop repeat 200 count (recv pull)))))))
 
+;; Like zmq_close, CLOSE returns at once whatever is still queued.
+(defun close-returns-quickly-p (s)
+  (let ((start (get-internal-real-time)))
+    (close s)
+    (< (- (get-internal-real-time) start) (* 0.5 internal-time-units-per-second))))
+
+(test close-returns-at-once-and-inproc-messages-stay-readable
+  (with-ctx ()
+    (let* ((pull (sock :pull :rcvtimeo 2000))
+           (push (make-socket *ctx* :push :linger -1)))
+      (bind pull "inproc://close-at-once")
+      (connect push "inproc://close-at-once")
+      (dotimes (i 3) (send push (format nil "m~D" i)))
+      ;; Nobody has read anything yet: close must not wait for the reader.
+      (is (close-returns-quickly-p push))
+      (is (equal '("m0" "m1" "m2") (loop repeat 3 collect (recv-string pull)))
+          "queued inproc messages are still delivered after the sender closed"))))
+
+(test close-returns-at-once-and-tcp-lingers-in-background
+  (with-ctx ()
+    (let* ((pull (sock :pull :rcvtimeo 3000))
+           (ep (bind-fresh pull :tcp))
+           (push (make-socket *ctx* :push :linger -1 :sndhwm 0)))
+      (connect push ep)
+      (send push "warmup")
+      (is (string= "warmup" (recv-string pull)))
+      ;; Far more than the kernel buffers hold, so most is still queued at close.
+      (let ((big (make-array 100000 :element-type '(unsigned-byte 8) :initial-element 7)))
+        (dotimes (i 200) (send push big)))
+      (is (close-returns-quickly-p push))
+      (signals zmtp:socket-closed (send push "after close"))
+      (is (= 200 (loop repeat 200 count (recv pull)))
+          "the lingering socket still delivers everything"))))
+
+(test inproc-name-is-free-as-soon-as-the-binder-closes
+  (with-ctx ()
+    (let ((a (sock :pull)))
+      (bind a "inproc://reused")
+      (close a)
+      (let ((b (sock :pull)))
+        (is (string= "inproc://reused" (bind b "inproc://reused")))))))
+
+(test context-term-gives-up-on-a-stuck-linger
+  (let* ((ctx (make-context))
+         (pull (make-socket ctx :pull :linger 0 :rcvhwm 1))
+         (ep (bind pull "tcp://127.0.0.1:*"))
+         (push (make-socket ctx :push :linger -1 :sndhwm 0)))
+    (connect push ep)
+    (send push "warmup")
+    (recv pull)
+    ;; The reader never reads again, so this can never all be delivered.
+    (let ((big (make-array 100000 :element-type '(unsigned-byte 8) :initial-element 7)))
+      (dotimes (i 200) (send push big)))
+    (is (close-returns-quickly-p push))
+    (let ((start (get-internal-real-time)))
+      (context-term ctx :timeout 1000)
+      (is (< (- (get-internal-real-time) start) (* 3 internal-time-units-per-second))
+          "CONTEXT-TERM waits for the lingering socket only up to its timeout"))))
+
 (test context-term-wakes-blocked-recv
   (let* ((ctx (make-context))
          (pull (make-socket ctx :pull :linger 0))

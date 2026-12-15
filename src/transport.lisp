@@ -1064,6 +1064,8 @@ already open (each costs a reader and a writer thread)."
   ((link :initarg :link :reader end-link)
    (side :initarg :side :reader end-side)))
 
+(defmethod owner-shares-queues-p ((link inproc-link)) t)
+
 (defmethod endpoint-name ((end inproc-end))
   (format nil "inproc://~A" (inproc-link-name (end-link end))))
 
