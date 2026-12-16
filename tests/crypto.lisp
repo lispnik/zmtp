@@ -13,7 +13,7 @@
 (defparameter *shared* (hex "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"))
 (defparameter *nonce* (hex "000102030405060708090a0b0c0d0e0f1011121314151617"))
 (defparameter *message*
-  (let ((v (make-array 131 :element-type '(unsigned-byte 8))))
+  (let ((v (make-array 131 :element-type '(unsigned-byte 8) :initial-element 0)))
     (dotimes (i 131 v) (setf (aref v i) (mod (+ (* i 7) 3) 256)))))
 
 (test x25519-rfc7748
@@ -60,6 +60,24 @@
         (is (equalp (ironclad-x25519 k u) (zmtp::x25519-scalarmult k u))
             "scalar ~A, u ~A" k u)))))
 
+(test x25519-limb-sizes-agree
+  ;; X25519-SCALARMULT uses 51-bit limbs on SBCL and 16-bit limbs elsewhere; both
+  ;; are compiled on every Lisp, so check each against the other here, on the RFC
+  ;; vector and on random and edge-case inputs.
+  (let ((k (hex "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"))
+        (u (hex "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
+        (want (hex "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")))
+    (is (equalp want (zmtp::x25519-scalarmult-16 k u)))
+    (is (equalp want (zmtp::x25519-scalarmult-51 k u))))
+  (let ((edge (list (octets-of 0) (octets-of 0 1 0) (octets-of #xff #xec #x7f)
+                    (octets-of #xff #xed #x7f) (octets-of #xff #xee #x7f) (octets-of #xff #xff #x7f)
+                    (octets-of #xff) (octets-of #x80))))
+    (dotimes (i 40)
+      (let ((k (ironclad:random-data 32))
+            (u (if (< i (length edge)) (nth i edge) (ironclad:random-data 32))))
+        (is (equalp (zmtp::x25519-scalarmult-51 k u) (zmtp::x25519-scalarmult-16 k u))
+            "scalar ~A, u ~A" k u)))))
+
 (defun disassembly (fn)
   ;; Standard printer settings, so that mnemonics and names come out upper case
   ;; whatever the user's *PRINT-CASE*.
@@ -67,8 +85,13 @@
     (let ((*print-readably* nil))
       (with-output-to-string (s) (disassemble fn :stream s)))))
 
+;;; The constant-time checks below read SBCL's disassembly, and the property holds
+;;; only on SBCL: elsewhere the 64x64-bit high multiply is a bignum product (see
+;;; src/x25519.lisp), so they run on SBCL only.
+
 (defparameter *x25519-functions* '(zmtp::%x25519 zmtp::fe-invert zmtp::fe-pack zmtp::fe-unpack))
 
+#+sbcl
 (test x25519-uses-only-machine-arithmetic
   ;; Generic arithmetic switches to bignums for large values, so its running time
   ;; depends on the data.  It may not appear in the compiled field code, neither as
@@ -97,7 +120,7 @@
                                :test #'string=)
                        "~A calls ~A" fn name)))))))
 
-#+arm64
+#+(and sbcl arm64)
 (defun arm64-instructions (fn)
   "The instructions of FN's disassembly as (mnemonic operands) lists, labels dropped."
   (with-input-from-string (in (disassembly fn))
@@ -114,7 +137,7 @@
                       (list (subseq text 0 (or space (length text)))
                             (if space (string-trim " " (subseq text space)) ""))))))
 
-#+arm64
+#+(and sbcl arm64)
 (test x25519-branches-only-on-loop-counters
   ;; Every conditional branch must come straight after a compare of a register
   ;; with a loop bound.  Fixnums are tagged, so the bounds 2 and 4 show as #4 and
@@ -148,7 +171,7 @@
         (is (plusp branches) "~A: found no conditional branches" fn)))))
 
 (test x25519-rejects-low-order-point
-  (signals zmtp:protocol-error (zmtp::x25519 *alice-sk* (make-array 32 :element-type '(unsigned-byte 8)))))
+  (signals zmtp:protocol-error (zmtp::x25519 *alice-sk* (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))))
 
 (test box-beforenm-matches-libsodium
   ;; Exercises HSalsa20.

@@ -22,7 +22,7 @@
 (defun fresh-endpoint (transport)
   (ecase transport
     (:tcp "tcp://127.0.0.1:*")
-    (:ipc (format nil "ipc:///tmp/zmtp-test-~D-~D.sock" (sb-posix:getpid) (incf *counter*)))
+    (:ipc (format nil "ipc:///tmp/zmtp-test-~D-~D.sock" (getpid) (incf *counter*)))
     (:inproc (format nil "inproc://test-~D" (incf *counter*)))))
 
 (defun bind-fresh (s transport)
@@ -262,10 +262,10 @@
            (pub (sock :pub)) (sub (sock :sub :subscribe "")))
       (connect pub upstream)
       (connect sub downstream)
-      (let ((thread (sb-thread:make-thread (lambda () (proxy xsub xpub)) :name "proxy")))
+      (let ((thread (bt2:make-thread (lambda () (proxy xsub xpub)) :name "proxy")))
         (is (wait-until (lambda () (send pub "through") (ignore-errors (recv sub :dontwait t)))))
         (context-term *ctx* :timeout 2000)
-        (is-false (sb-thread:thread-alive-p (progn (sb-thread:join-thread thread :default nil :timeout 2) thread)))))))
+        (is-true (zmtp::join-thread-within thread 2) "the proxy returns")))))
 
 ;;; Queueing, HWM, timeouts
 
@@ -467,25 +467,22 @@
 (test handshake-timeout-on-silent-peer
   ;; A raw TCP server that accepts but never speaks: the client must give up.
   (with-ctx ()
-    (let ((server (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-      (setf (sb-bsd-sockets:sockopt-reuse-address server) t)
-      (sb-bsd-sockets:socket-bind server #(127 0 0 1) 0)
-      (sb-bsd-sockets:socket-listen server 5)
+    (multiple-value-bind (server port) (tcp-listen :reuse-address t)
       (unwind-protect
-           (let* ((port (nth-value 1 (sb-bsd-sockets:socket-name server)))
-                  (client (sock :push :handshake-ivl 200 :reconnect-ivl 10000)))
+           (let ((client (sock :push :handshake-ivl 200 :reconnect-ivl 10000)))
              (connect client (format nil "tcp://127.0.0.1:~D" port))
-             (let ((conn (sb-bsd-sockets:socket-accept server)))
+             (let* ((conn (raw-accept-wait server))
+                    (stream (raw-stream conn)))
                (unwind-protect
-                    (let ((stream (sb-bsd-sockets:socket-make-stream conn :input t :element-type '(unsigned-byte 8))))
+                    (progn
                       ;; Read the greeting, then expect EOF once the handshake times out.
                       (let ((buf (make-array 64 :element-type '(unsigned-byte 8))))
                         (is (= 64 (read-sequence buf stream))))
                       (let ((start (zmtp::now-ms)))
                         (is (null (ignore-errors (loop (when (null (read-byte stream nil nil)) (return nil))))))
                         (is (< (- (zmtp::now-ms) start) 3000))))
-                 (sb-bsd-sockets:socket-close conn))))
-        (sb-bsd-sockets:socket-close server)))))
+                 (close-raw-stream stream))))
+        (raw-close server)))))
 
 (test maxmsgsize-drops-connection
   (with-ctx ()
@@ -504,7 +501,7 @@
       (connect b (bind-fresh a :inproc))
       (bind-fresh c :inproc)
       (is (null (poll (list (cons a '(:pollin)) (cons c '(:pollin))) :timeout 50)))
-      (sb-thread:make-thread (lambda () (sleep 0.1) (send b "wake")))
+      (bt2:make-thread (lambda () (sleep 0.1) (send b "wake")))
       (let ((ready (poll (list (cons a '(:pollin)) (cons c '(:pollin))) :timeout 3000)))
         (is (equal (list (cons a '(:pollin))) ready)))
       (is (string= "wake" (recv-string a)))
@@ -604,11 +601,11 @@
          (pull (make-socket ctx :pull :linger 0))
          (result nil))
     (bind pull "inproc://blocked")
-    (let ((thread (sb-thread:make-thread
+    (let ((thread (bt2:make-thread
                    (lambda () (handler-case (recv pull) (zmtp:zmtp-error (e) (setf result e)))))))
       (sleep 0.1)
       (context-term ctx :timeout 2000)
-      (sb-thread:join-thread thread :default nil :timeout 2)
+      (zmtp::join-thread-within thread 2)
       (is (typep result 'zmtp:zmtp-error)))))
 
 (test closed-socket-errors
@@ -648,28 +645,26 @@
   (with-ctx ()
     (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp)) (push (sock :push)) (n 20000))
       (connect push ep)
-      (let ((sender (sb-thread:make-thread (lambda () (dotimes (i n) (send push (format nil "~D" i)))))))
+      (let ((sender (bt2:make-thread (lambda () (dotimes (i n) (send push (format nil "~D" i)))))))
         (is (= n (loop for i below n
                        count (string= (format nil "~D" i) (recv-string pull)))))
-        (sb-thread:join-thread sender)))))
+        (zmtp::join-thread-within sender 10)))))
 
 (defun raw-null-peer (endpoint socket-type)
-  "A raw TCP connection to ENDPOINT that has completed a NULL handshake as SOCKET-TYPE."
-  (let* ((port (parse-integer endpoint :start (1+ (position #\: endpoint :from-end t))))
-         (raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-    (sb-bsd-sockets:socket-connect raw #(127 0 0 1) port)
-    (let ((st (sb-bsd-sockets:socket-make-stream raw :input t :output t :element-type '(unsigned-byte 8))))
-      (write-sequence (zmtp::make-greeting "NULL" nil) st)
-      (dolist (c (zmtp::mechanism-start (make-instance 'zmtp::null-mechanism :socket-type socket-type)))
-        (zmtp::write-frame st c :command t))
-      (finish-output st)
-      (values st raw))))
+  "A raw TCP connection to ENDPOINT that has completed a NULL handshake as SOCKET-TYPE.
+Returns (values stream raw); close it with CLOSE-RAW-STREAM."
+  (multiple-value-bind (st raw) (raw-tcp-client endpoint)
+    (write-sequence (zmtp::make-greeting "NULL" nil) st)
+    (dolist (c (zmtp::mechanism-start (make-instance 'zmtp::null-mechanism :socket-type socket-type)))
+      (zmtp::write-frame st c :command t))
+    (finish-output st)
+    (values st raw)))
 
 (test subscribe-commands-ignored-by-non-publishers
   ;; SUBSCRIBE/CANCEL are for publishers; a PULL must not hand them up as data.
   (with-ctx ()
     (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp)))
-      (multiple-value-bind (st raw) (raw-null-peer ep :push)
+      (let ((st (raw-null-peer ep :push)))
         (unwind-protect
              (progn
                (zmtp::write-frame st (zmtp::make-command "SUBSCRIBE" (str "abc")) :command t)
@@ -678,4 +673,32 @@
                (finish-output st)
                (is (string= "data" (recv-string pull)) "only the data frame arrives")
                (signals zmtp:again (progn (settle) (recv pull :dontwait t))))
-          (sb-bsd-sockets:socket-close raw))))))
+          (close-raw-stream st))))))
+
+(test inproc-messages-survive-a-connecter-closed-before-bind
+  ;; As in libzmq: what a socket sent to an inproc name that was not yet bound is
+  ;; delivered once it is bound, even if the sender closed in between.
+  (with-ctx ()
+    (let ((push (sock :push)))
+      (connect push "inproc://orphan-pipeline")
+      (dolist (m '("one" "two" "three")) (send push m))
+      (close push))
+    (let ((pull (sock :pull :rcvtimeo 2000)))
+      (bind pull "inproc://orphan-pipeline")
+      (is (equal '("one" "two" "three")
+                 (loop repeat 3 collect (recv-string pull))))))
+  (with-ctx ()
+    (let ((a (sock :pair)))
+      (connect a "inproc://orphan-pair")
+      (send a "hi")
+      (close a))
+    (let ((b (sock :pair :rcvtimeo 2000)))
+      (bind b "inproc://orphan-pair")
+      (is (string= "hi" (recv-string b)))
+      ;; The closed peer is gone once drained, so a new one can take its place.
+      (let ((c (sock :pair :rcvtimeo 2000)))
+        (is (wait-until (lambda ()
+                          (handler-case (progn (connect c "inproc://orphan-pair") t)
+                            (zmtp:not-supported () nil)))))
+        (send c "again")
+        (is (string= "again" (recv-string b)))))))

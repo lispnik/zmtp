@@ -151,13 +151,13 @@ on timeout)."
       (unwind-protect
            (if (null fds)
                (loop
-                 (let ((gen (sb-thread:with-mutex ((signaler-mutex psig)) (signaler-generation psig)))
+                 (let ((gen (with-mutex ((signaler-mutex psig)) (signaler-generation psig)))
                        (ready (ready-sockets)))
                    (when ready
                      (return ready))
                    (when (and deadline (>= (now-ms) deadline))
                      (return nil))
-                   (sb-thread:with-mutex ((signaler-mutex psig))
+                   (with-mutex ((signaler-mutex psig))
                      (signaler-wait psig (lambda () (/= gen (signaler-generation psig))) deadline))))
                (let ((wakeup (and sockets (make-wakeup))))
                  (setf (signaler-wakeup psig) wakeup)
@@ -189,7 +189,7 @@ on timeout)."
   "The ZAP handler a handshake on CTX should use: the Lisp hook, else a function
 that asks the handler bound at inproc://zeromq.zap.01, else NIL (accept)."
   (or (context-zap-handler ctx)
-      (and (sb-thread:with-mutex ((context-mutex ctx))
+      (and (with-mutex ((context-mutex ctx))
              (gethash "zeromq.zap.01" (context-inproc-binds ctx)))
            (lambda (request) (zap-inproc-request ctx request)))))
 
@@ -201,7 +201,7 @@ that asks the handler bound at inproc://zeromq.zap.01, else NIL (accept)."
 
 (defun zap-inproc-request (ctx request)
   "Ask the ZAP handler at inproc://zeromq.zap.01; returns (values status user-id metadata)."
-  (let ((id (format nil "~D" (sb-ext:atomic-incf (car (load-time-value (list 0))))))
+  (let ((id (format nil "~D" (bt2:atomic-integer-incf (load-time-value (bt2:make-atomic-integer :value 0)))))
         (req (make-socket ctx :req :linger 0 :rcvtimeo 10000 :sndtimeo 10000)))
     (unwind-protect
          (handler-case

@@ -15,7 +15,7 @@
       ;; e.g. "tcp://127.0.0.1:53114", which is what clients connect to.
       (let ((endpoint (zmtp:bind server "tcp://127.0.0.1:*")))
         ;; The server runs in its own thread, as it would in its own process.
-        (let ((thread (sb-thread:make-thread
+        (let ((thread (bt2:make-thread
                        (lambda ()
                          (dotimes (i 3)
                            ;; RECV-STRING decodes the frame as UTF-8.
@@ -30,5 +30,5 @@
             (dotimes (i 3)
               (zmtp:send client (format nil "Hello #~D" i))
               (format t "~&client got: ~A~%" (zmtp:recv-string client))))
-          (sb-thread:join-thread thread)
+          (bt2:join-thread thread)
           t)))))

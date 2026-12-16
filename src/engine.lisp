@@ -12,53 +12,61 @@
 ;;; Raw socket I/O
 ;;;
 ;;; The input stream owns the socket's fd, the output stream owns a dup() of
-;;; it, so the two threads never share a Lisp stream object.  The
-;;; sb-bsd-sockets finalizer is cancelled because the streams close the fds.
+;;; it, so the two threads never share a Lisp stream object.  Closing the
+;;; streams closes the fds.
 
 (defstruct (conn (:constructor %make-conn))
   raw in out
-  (lock (sb-thread:make-mutex :name "zmtp conn"))
+  (out-fd -1)                           ; the dup() the output stream owns
+  (lock (make-mutex "zmtp conn"))
   (closed nil)
   (peer-address ""))
 
 (defun peer-address-string (raw)
   (or (ignore-errors
-       (when (typep raw '(or sb-bsd-sockets:inet-socket sb-bsd-sockets:inet6-socket))
-         (multiple-value-bind (addr port) (sb-bsd-sockets:socket-peername raw)
-           (format-tcp-address addr port))))
+       (when (inet-socket-p raw)
+         (multiple-value-bind (addr port) (raw-peer-address raw)
+           (and addr (format-tcp-address addr port)))))
       ""))
 
 (defun make-conn (raw)
-  (let* ((fd (sb-bsd-sockets:socket-file-descriptor raw))
-         (dup (sb-unix:unix-dup fd)))
-    (unless (and dup (>= dup 0))
-      (sb-bsd-sockets:socket-close raw)
-      (error 'protocol-error :message "dup() failed"))
-    (sb-ext:cancel-finalization raw)
+  (let* ((fd (raw-fd raw))
+         (dup (handler-case (sys-dup fd)
+                (os-error ()
+                  (raw-close raw)
+                  (error 'protocol-error :message "dup() failed")))))
     (%make-conn :raw raw
-                :in (sb-sys:make-fd-stream fd :input t :element-type '(unsigned-byte 8)
-                                              :buffering :full :name "zmtp in")
-                :out (sb-sys:make-fd-stream dup :output t :element-type '(unsigned-byte 8)
-                                                :buffering :full :name "zmtp out")
+                :in (make-fd-input-stream fd)
+                :out (make-fd-output-stream dup)
+                :out-fd dup
                 :peer-address (peer-address-string raw))))
 
 (defun conn-shutdown (conn)
   "Wake any thread blocked on CONN.  Safe to call repeatedly and from any thread."
-  (sb-thread:with-mutex ((conn-lock conn))
+  (with-mutex ((conn-lock conn))
     (unless (conn-closed conn)
-      (ignore-errors (sb-bsd-sockets:socket-shutdown (conn-raw conn) :direction :io)))))
+      (ignore-errors (raw-shutdown (conn-raw conn))))))
 
 (defun conn-close (conn)
   "Close CONN's fds.  Returns NIL, or an errno (possibly 0 when unknown) if closing
 one of them failed."
-  (sb-thread:with-mutex ((conn-lock conn))
+  (with-mutex ((conn-lock conn))
     (unless (conn-closed conn)
       (setf (conn-closed conn) t)
-      (ignore-errors (sb-bsd-sockets:socket-shutdown (conn-raw conn) :direction :io))
+      (ignore-errors (raw-shutdown (conn-raw conn)))
+      ;; The streams close the fds; the raw socket must not close them again.
+      (setf (raw-socket-closed (conn-raw conn)) t)
       (let ((failed nil))
-        (dolist (stream (list (conn-out conn) (conn-in conn)) failed)
-          (handler-case (cl:close stream :abort t)
-            (error () (setf failed (or failed (sb-alien:get-errno))))))))))
+        (loop for stream in (list (conn-out conn) (conn-in conn))
+              for fd in (list (conn-out-fd conn) (raw-fd (conn-raw conn)))
+              do (handler-case (cl:close stream :abort t)
+                   (error ()
+                     ;; Some Lisps (ECL, after a write to a closed peer failed)
+                     ;; signal here without closing the descriptor: close it.
+                     (setf failed (or failed (errno)))
+                     #+ecl (sys-close fd)
+                     #-ecl fd)))
+        failed))))
 
 ;;; Engine
 
@@ -300,7 +308,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
   (let ((raw (conn-raw (engine-conn e)))
         (buf (make-octets 65536)))
     (loop
-      (let ((n (nth-value 1 (sb-bsd-sockets:socket-receive raw buf (length buf)))))
+      (let ((n (ignore-errors (raw-receive raw buf))))
         (when (or (null n) (zerop n))
           (return))
         (setf (engine-last-recv e) (now-ms))
@@ -404,7 +412,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
            (error (c) (debug-log "reader: ~A" c)))
       (engine-stop e)
       (when (engine-writer e)
-        (sb-thread:join-thread (engine-writer e) :default nil :timeout 5))
+        (join-thread-within (engine-writer e) 5))
       (let ((errno (conn-close (engine-conn e))))
         (when errno
           (engine-event e :close-failed errno)))

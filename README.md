@@ -1,19 +1,19 @@
 # zmtp — ZeroMQ in pure Common Lisp
 
-A ZeroMQ implementation written in Common Lisp for SBCL, without libzmq. Its only foreign
-calls are a few libc socket functions (`connect`, `bind`, `getsockopt`, `setsockopt`,
-`if_nametoindex`) that `sb-bsd-sockets` does not cover.
+A ZeroMQ implementation written in Common Lisp, without libzmq. It runs on SBCL,
+Clozure CL and ECL, on Linux, macOS and FreeBSD. Its foreign calls are to the C
+library's socket, `poll` and name-lookup functions, made through CFFI.
 It covers the ZMTP 3.1 wire protocol, all eleven classic socket types, the tcp, ipc
 and inproc transports, and NULL, PLAIN and CURVE security, each in both the client
 and server role. It interoperates with libzmq 4.3; the interop test suite checks this.
 
-Dependencies: SBCL (`sb-bsd-sockets`), Ironclad. Tests: fiveam, sb-posix.
+Dependencies: CFFI, bordeaux-threads (v2 API), babel, Ironclad. Tests: fiveam.
 
 ## Install (ocicl)
 
 ```sh
 cd zmtp
-ocicl install ironclad fiveam
+ocicl install cffi bordeaux-threads babel ironclad fiveam
 ```
 
 ```lisp
@@ -23,7 +23,7 @@ ocicl install ironclad fiveam
 ```
 
 The interop suite runs whichever `python3` is first on `PATH`, so a virtualenv works:
-`python3 -m venv .venv && .venv/bin/pip install pyzmq`, then start SBCL with
+`python3 -m venv .venv && .venv/bin/pip install pyzmq`, then start your Lisp with
 `PATH=$PWD/.venv/bin:$PATH`.
 
 ## Example
@@ -87,7 +87,7 @@ them with `run-all` (CI runs them too):
 | `last-value-cache` | `12-last-value-cache.lisp` | XPUB subscription messages and `:xpub-manual-last-value` |
 | `stream-http` | `13-stream-http.lisp` | a STREAM socket serving HTTP to a plain TCP client |
 | `lazy-pirate` | `14-lazy-pirate.lisp` | reliable request/reply with `:rcvtimeo`, `:req-relaxed` and `:req-correlate` |
-| `event-loop` | `15-event-loop.lisp` | `poll` on raw file descriptors, and `:fd` inside SBCL's SERVE-EVENT |
+| `event-loop` | `15-event-loop.lisp` | `poll` on raw file descriptors, and `:fd` inside a small poll(2) event loop |
 | `metadata-and-notifications` | `16-metadata-and-notifications.lisp` | `:metadata`, `message-property`, `:router-notify`, `:hello-msg`, `:disconnect-msg` |
 | `reusable-buffer` | `17-reusable-buffer.lisp` | `recv-into`: decoding binary messages from one reused buffer, and detecting truncation |
 | `paranoid-pirate` | `18-paranoid-pirate.lisp` | a broker that tracks workers with heartbeats and re-queues the jobs of workers that crash |
@@ -95,7 +95,7 @@ them with `run-all` (CI runs them too):
 | `back-pressure` | `20-back-pressure.lisp` | a slow subscriber: dropping at the high-water mark, blocking with `:xpub-nodrop`, and conflation |
 | `graceful-shutdown` | `21-graceful-shutdown.lisp` | `context-shutdown` to stop threads blocked in `recv`, `poll` or work, then `context-term` |
 | `python-interop` | `22-python-interop.lisp` | a pyzmq (libzmq) REQ client talking CURVE to a Lisp ROUTER, run as a child process; skipped without pyzmq |
-| `two-processes` | `23-two-processes.lisp` | a worker in a second SBCL process, PUSH/PULL over `ipc://`, with a startup timeout and a clean STOP |
+| `two-processes` | `23-two-processes.lisp` | a worker in a second Lisp process (the same implementation), PUSH/PULL over `ipc://`, with a startup timeout and a clean STOP |
 | `http-gateway` | `24-http-gateway.lisp` | HTTP clients → STREAM gateway → DEALER → REP workers |
 | `chat` | `25-chat.lisp` | a chat room: clients send on DEALER to a ROUTER, the server republishes on PUB |
 
@@ -139,6 +139,19 @@ Socket options (libzmq names and defaults): `:sndhwm :rcvhwm` (1000), `:linger` 
 `:use-fd` (-1), `:xpub-manual-last-value`, `:only-first-subscribe`, `:router-notify`,
 `:hello-msg`, `:disconnect-msg`, `:hiccup-msg`, `:metadata`; read-only `:type
 :last-endpoint :rcvmore :events :fd :mechanism :thread-safe :topics-count`.
+
+Old aliases, accepted so code written for older libzmq versions works unchanged (libzmq
+deprecated them; prefer the new names in new code):
+
+- `:identity` — the old name of `:routing-id` (ZMQ_IDENTITY).
+- `:ipv4only` — the inverse of `:ipv6` (ZMQ_IPV4ONLY); T by default.
+- `:router-raw` (write-only) — ZMQ_ROUTER_RAW, from before STREAM sockets existed. Set
+  on a ROUTER before it binds or connects, it turns the socket into a STREAM socket
+  (`:type` then reads `:stream`) that, like libzmq's raw router, does not report
+  connects and disconnects (`:stream-notify` NIL). Setting it to NIL does nothing.
+- `:affinity` — ZMQ_AFFINITY, a bitmask choosing which of libzmq's I/O threads serve
+  the socket. This library has no I/O-thread pool (each connection has its own
+  threads), so it is stored and read back but has no effect.
 
 Two defaults differ from libzmq, because each connection here costs a reader and a writer
 thread:
@@ -360,9 +373,11 @@ transport  tcp/ipc listeners, reconnecting sessions, inproc links
 engine     one connection: greeting, handshake, frames, heartbeats (reader + writer thread)
 mechanism  NULL / PLAIN / CURVE client+server as pure state machines, ZAP hook
 wire       greeting, frames, commands, metadata (pure functions)
-x25519     constant-time X25519 (RFC 7748)
+x25519     constant-time X25519 (RFC 7748) in 51-bit limbs (SBCL)
+x25519-16  the same in 16-bit fixnum limbs (CCL, ECL)
 crypto     crypto_box / secretbox: own X25519 and HSalsa20, Ironclad XSalsa20 and Poly1305
 z85        RFC 32
+sys        the OS and threads: sockets, poll, pipes, errno via CFFI; fd streams; bordeaux-threads
 ```
 
 - Each socket has a single mutex and condition variable (a *signaler*). Pipes are pairs of
@@ -384,14 +399,17 @@ z85        RFC 32
   Assembling costs one extra copy, so a frame within an explicit `:maxmsgsize` is read
   in one piece instead: the limit already says how much a peer may make us allocate.
 - Copies: SEND keeps the caller's octet vector (one array can sit in many peers'
-  queues), the engine writes it to the kernel through SBCL's stream buffer, and the
+  queues), the engine writes it to the kernel through the Lisp's own fd-stream buffer, and the
   receiver gets one freshly allocated array per frame. Bypassing the stream buffers
   with direct read(2)/write(2) into the final arrays was tried and measured no faster
   (`bench/large.lisp`): kernel copies, allocation and GC dominate.
 - X25519 uses 5 limbs of 51 bits, a Montgomery ladder of a fixed 255 steps, and swaps
   done with a mask. Limb products are 128 bits: the low word is a modular multiply and
   the high word comes from `sb-kernel:%multiply-high`, which SBCL compiles inline to one
-  instruction (`UMULH` on arm64, `MUL` on x86-64). Everything else is 64-bit modular
+  instruction (`UMULH` on arm64, `MUL` on x86-64). Other Lisps have no such operation
+  and would need bignums for it, so there `src/x25519-16.lisp` is used instead: the
+  same ladder in TweetNaCl's representation, 16 limbs of 16 bits, where every
+  intermediate value stays a fixnum. Everything else in the 51-bit version is 64-bit modular
   arithmetic, with carries computed by bit operations rather than comparisons, so no
   bignum arithmetic (whose time depends on operand size) is involved. The tests check the
   compiled code for this:
@@ -467,7 +485,7 @@ z85        RFC 32
   - `(zmtp-fuzz::run-socket-fuzz)`, about 90 s: the subscription trie and queues against
     models, random traffic for every pattern over inproc, tcp and ipc, and hostile raw
     peers (garbage, oversized frame headers, huge subscriptions, slow and abrupt
-    disconnects), with the crash cases run in a child SBCL with a small heap
+    disconnects), with the crash cases run in a child process of the same Lisp with a small heap
 
 Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
 `bench/pubsub.lisp` and `bench/large.lisp`; they vary a good deal between runs):
@@ -482,24 +500,30 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
 
 ## Limitations
 
-- SBCL only: it uses `sb-bsd-sockets`, `sb-thread` and `sb-sys`.
+- Runs on SBCL, Clozure CL and ECL. All the OS and thread code is in `src/sys.lisp`
+  (CFFI and bordeaux-threads); another Lisp with native threads and CFFI support needs
+  little more than its constructor for a binary stream on a file descriptor there.
+  Windows is not supported: the library uses POSIX sockets, `poll` and pipes.
+- The benchmark figures above are SBCL's. On CCL and ECL, as measured on the same
+  machine, messages over TCP run at roughly a quarter of SBCL's rate, a CURVE connect
+  takes 45 to 70 ms instead of about 3 ms (X25519 does 16-bit limb arithmetic there),
+  and CURVE encryption of large messages is slowest on CCL, where Ironclad's
+  XSalsa20 and Poly1305 run several times slower than on SBCL or ECL.
 - Host name lookup blocks the connecting thread (not the caller of `connect`), and a
   slow lookup is not cut short by closing the socket.
-- Non-blocking connects, scoped IPv6 addresses, keepalive tuning, `:sndbuf`, `:rcvbuf`,
-  `:tos` and the IPC peer filters need the per-OS constants this library knows: Linux,
-  macOS and FreeBSD. Elsewhere connects block, scopes are rejected, only
-  `:tcp-keepalive` itself takes effect, the buffer and TOS options are ignored and
-  setting an IPC filter signals `not-supported`. `:bindtodevice` and `:ipc-filter-pid`
-  work on Linux and macOS only; elsewhere setting them signals `not-supported`.
-  `:tcp-maxrt` takes effect on Linux and macOS only.
+- Socket calls need per-OS constants and struct layouts, which this library has for
+  Linux, macOS and FreeBSD only. `:bindtodevice` and `:ipc-filter-pid` work on Linux and
+  macOS only; elsewhere setting them signals `not-supported`. `:tcp-maxrt` takes effect
+  on Linux and macOS only.
 - Peers must speak ZMTP 3.x. ZMTP 1.0/2.0 (libzmq < 3.2) is not supported.
 - Not implemented: draft socket types (CLIENT/SERVER, RADIO/DISH, …).
-- `:connect-delayed` is only emitted where connects are non-blocking (Linux, macOS,
-  FreeBSD). `:bind-failed` is not emitted for `inproc://`, as in libzmq.
+- `:bind-failed` is not emitted for `inproc://`, as in libzmq.
 - Constant-time X25519 is shown, not guaranteed: Common Lisp gives no such guarantee, and
   the checks above are of SBCL's compiled code on the machines tested. The branch check
-  runs on arm64 only; the call and allocation checks run everywhere. It relies on
-  `sb-kernel:%multiply-high`, an SBCL internal.
+  runs on arm64 only; the call and allocation checks run everywhere. The checks
+  cover SBCL's 51-bit version only. The 16-bit version used on CCL and ECL is written
+  the same way (fixed ladder, masked swaps, no bignums, no secret-dependent branches or
+  indexes), but its compiled code has not been checked.
 - On each send, a PUB socket still glances at every peer's inbound queue for new
   subscriptions (one unlocked length check per peer), so publishing cost still grows
   slightly with the number of peers.

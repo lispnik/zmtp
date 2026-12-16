@@ -3,8 +3,10 @@
 ;;;; The field operations are checked against bignum arithmetic mod p, with limbs
 ;;;; biased towards the edges of their documented bounds; X25519 itself against a
 ;;;; bignum transcription of RFC 7748 and against Ironclad, including calls that
-;;;; reuse dirty scratch space.  Inputs favour values near p, 2^255 and the 2^51
-;;;; limb boundaries, sparse and dense bit patterns, and all-0x00/0x7F/0x80/0xFF.
+;;;; reuse dirty scratch space.  Both implementations are checked on every
+;;;; Lisp: the 51-bit-limb one (X25519-SCALARMULT-51, used on SBCL) and the
+;;;; 16-bit-limb one (X25519-SCALARMULT-16, used on CCL and ECL).  Inputs favour
+;;;; values near p, 2^255 and the 2^51 limb boundaries, sparse and dense bit patterns, and all-0x00/0x7F/0x80/0xFF.
 ;;;;
 ;;;;   (asdf:test-system "zmtp/fuzz")                      ; quick run, random seed
 ;;;;   (zmtp-fuzz:run-fuzz :field 4000000 :e2e 60000 :seed 42)  ; longer, reproducible
@@ -21,12 +23,27 @@
 ;; (e.g. to check that the fuzzer catches a planted bug) takes effect here.
 (declaim (notinline fe-mul fe-add fe-sub fe-pack fe-unpack fe-invert))
 
+(defun seeded (seed)
+  "A RANDOM-STATE determined by the integer SEED (reproducible on a given Lisp)."
+  (zmtp-tests::seeded-random-state seed))
+
+(defun run-threads (n name fn)
+  "Run (FN i) for i below N, each on its own thread, and wait for them all."
+  (let ((threads (loop for i below n
+                       collect (let ((i i))
+                                 (bt2:make-thread (lambda ()
+                                                    ;; BT2 threads start with it true.
+                                                    (let ((*print-readably* nil)) (funcall fn i)))
+                                                  :name name)))))
+    ;; Not BT2:JOIN-THREAD, which can hang on CCL for a thread that has already ended.
+    (dolist (th threads) (loop until (zmtp::join-thread-within th 60)))))
+
 (defconstant +p+ (- (expt 2 255) 19))
 (defvar *fail* 0)
-(defvar *lock* (sb-thread:make-mutex))
+(defvar *lock* (zmtp::make-mutex "fuzz"))
 (defmacro check (test fmt &rest args)
   `(unless ,test
-     (sb-thread:with-mutex (*lock*)
+     (zmtp::with-mutex (*lock*)
        (when (< (incf *fail*) 20) (format t "~&FAIL: ~@?~%" ,fmt ,@args)))))
 
 ;;; Helpers
@@ -136,6 +153,11 @@
              (got (x25519-scalarmult sk u))
              (out (make-octets 32)))
         (check (equalp got want) "x25519 sk=~A u=~A got ~A want ~A" sk u got want)
+        ;; Both implementations, whichever one X25519-SCALARMULT uses on this Lisp.
+        (let ((got51 (zmtp::x25519-scalarmult-51 sk u)))
+          (check (equalp got51 want) "x25519-51 sk=~A u=~A got ~A want ~A" sk u got51 want))
+        (let ((got16 (zmtp::x25519-scalarmult-16 sk u)))
+          (check (equalp got16 want) "x25519-16 sk=~A u=~A got ~A want ~A" sk u got16 want))
         (apply #'%x25519 sk u out z fes)
         (check (equalp out want) "%x25519 reused scratch sk=~A u=~A" sk u)
         (check (and (every #'zerop z) (every (lambda (f) (every #'zerop f)) fes)) "not wiped")
@@ -146,19 +168,23 @@
           (dolist (f fes) (dotimes (i 5) (setf (aref f i) (random (ash 1 64) rs))))
           (dotimes (i 32) (setf (aref z i) (random 256 rs))))))))
 
-(defun run-fuzz (&key (threads 8) (field 200000) (e2e 4000) (seed (get-universal-time)))
+(defun run-fuzz (&key (threads 8)
+                   (field #+sbcl 200000 #+ccl 20000 #-(or sbcl ccl) 5000)
+                   (e2e #+sbcl 4000 #+ccl 150 #-(or sbcl ccl) 50)
+                   (seed (get-universal-time)))
   "Run FIELD field-level and E2E end-to-end iterations on each of THREADS threads,
-thread N seeded with SEED + N.  Returns the number of failures."
+thread N seeded with SEED + N.  Returns the number of failures.  The defaults take
+about 30-60 s: elsewhere than SBCL the 51-bit field code runs on bignums and the
+threads barely run in parallel, so they are 10-80x smaller there."
   (setf *fail* 0)
   (format t "~&seed ~D, ~D threads, ~D field iterations and ~D e2e per thread~%" seed threads field e2e)
   (let ((start (get-internal-real-time)))
-    (mapc #'sb-thread:join-thread
-          (loop for tid below threads
-                collect (let ((tid tid))
-                          (sb-thread:make-thread
-                           (lambda ()
-                             (let ((rs (sb-ext:seed-random-state (+ seed tid))))
-                               (fuzz-field field rs)
-                               (fuzz-e2e e2e rs)))))))
+    (run-threads threads "x25519 fuzz"
+                 (lambda (tid)
+                   (let ((rs (seeded (+ seed tid))))
+                     (handler-case (progn (fuzz-field field rs)
+                                          (fuzz-e2e e2e rs))
+                       (serious-condition (c)
+                         (check nil "thread ~D escaped with ~S: ~A" tid (type-of c) c))))))
     (format t "~&done in ~,1Fs, ~D failures~%" (/ (- (get-internal-real-time) start) internal-time-units-per-second) *fail*))
   *fail*)

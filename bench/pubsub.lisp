@@ -1,10 +1,12 @@
 ;;;; bench/pubsub.lisp -- PUB fan-out cost with many subscribers on distinct topics
 ;;;;
 ;;;;   sbcl --non-interactive --eval '(asdf:load-system "zmtp")' --load bench/pubsub.lisp
+;;;;
+;;;; (or the same with ccl --batch or ecl, which need a final (uiop:quit) to exit).
 
 (defun bench-pub (subscribers n)
   "SUBSCRIBERS inproc SUB sockets, each on its own topic; publish N messages to one topic."
-  (zmtp:with-context (ctx)
+  (zmtp:with-context (ctx :max-sockets (+ subscribers 1))   ; the default is 1023
     (let ((pub (zmtp:make-socket ctx :pub :sndhwm 0 :linger 0))
           (subs '()))
       (zmtp:bind pub "inproc://bench-pub")

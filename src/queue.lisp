@@ -7,7 +7,7 @@
 (in-package #:zmtp)
 
 (defstruct (mqueue (:constructor make-mqueue (&key (hwm 1000) reader-signal writer-signal conflate)))
-  (mutex (sb-thread:make-mutex :name "zmtp queue"))
+  (mutex (make-mutex "zmtp queue"))
   (head '() :type list)
   (tail '() :type list)
   (count 0 :type fixnum)
@@ -32,7 +32,7 @@ reader never sleeps while the queue has items, and every reader re-checks the
 queue under its own signaler's mutex before it sleeps, so the wakeup for the
 first item covers the ones that follow it."
   (let ((pushed nil) (wake nil))
-    (sb-thread:with-mutex ((mqueue-mutex q))
+    (with-mutex ((mqueue-mutex q))
       (cond ((mqueue-conflate q)
              (let ((cell (list item)))
                (setf wake (null (mqueue-head q))
@@ -59,7 +59,7 @@ queue just holds ITEM).  Returns T."
   (if (mqueue-conflate q)
       (mqueue-push q item)
       (let ((wake nil))
-        (sb-thread:with-mutex ((mqueue-mutex q))
+        (with-mutex ((mqueue-mutex q))
           (setf wake (null (mqueue-head q)))
           (push item (mqueue-head q))
           (unless (mqueue-tail q)
@@ -72,7 +72,7 @@ queue just holds ITEM).  Returns T."
 (defun mqueue-pop (q)
   "Returns (values item t) or (values nil nil) if empty."
   (let (item found wake-writer)
-    (sb-thread:with-mutex ((mqueue-mutex q))
+    (with-mutex ((mqueue-mutex q))
       (when (mqueue-head q)
         (let ((was-full (mqueue-full-p q)))
           (setf item (pop (mqueue-head q))
@@ -86,11 +86,11 @@ queue just holds ITEM).  Returns T."
     (values item found)))
 
 (defun mqueue-peek (q)
-  (sb-thread:with-mutex ((mqueue-mutex q))
+  (with-mutex ((mqueue-mutex q))
     (values (car (mqueue-head q)) (and (mqueue-head q) t))))
 
 (defun mqueue-clear (q)
-  (sb-thread:with-mutex ((mqueue-mutex q))
+  (with-mutex ((mqueue-mutex q))
     (setf (mqueue-head q) nil (mqueue-tail q) nil (mqueue-count q) 0))
   (notify (mqueue-writer-signal q)))
 

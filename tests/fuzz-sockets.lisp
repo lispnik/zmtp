@@ -17,7 +17,8 @@
 ;;;;   4. hostile raw TCP/IPC peers against bound sockets, each attack followed by
 ;;;;      a well-behaved peer, with thread/fd leak and unhandled-condition checks
 ;;;;   5. attacks that can kill the process (huge declared frame sizes, deep and
-;;;;      huge subscription topics), run against a child SBCL with a small heap
+;;;;      huge subscription topics), run against a child Lisp (the same
+;;;;      implementation as this one) with a small heap
 ;;;;
 ;;;; Every failure is printed as "FAIL [context]: detail" and counted.
 
@@ -28,22 +29,25 @@
 
 (defvar *sf-failures* 0)
 (defvar *sf-ctx* "")                    ; global (not bound) so threads see it
-(defvar *sf-lock* (sb-thread:make-mutex :name "sfuzz"))
+(defvar *sf-lock* (bt2:make-recursive-lock :name "sfuzz"))
 (defvar *sf-unhandled* '())
 (defvar *sf-max-print* 60)
 
 (defun sfail (fmt &rest args)
-  (sb-thread:with-mutex (*sf-lock*)
+  (bt2:with-recursive-lock-held (*sf-lock*)
     (incf *sf-failures*)
     (when (<= *sf-failures* *sf-max-print*)
-      (format t "~&FAIL [~A]: ~?~%" *sf-ctx* fmt args)
+      ;; BT2 threads start with *PRINT-READABLY* true, which would make printing
+      ;; a condition or a closure signal.
+      (let ((*print-readably* nil))
+        (format t "~&FAIL [~A]: ~?~%" *sf-ctx* fmt args))
       (finish-output))))
 
 (defmacro scheck (test fmt &rest args)
   `(unless ,test (sfail ,fmt ,@args)))
 
 (defun note (fmt &rest args)
-  (format t "~&;; ~?~%" fmt args)
+  (let ((*print-readably* nil)) (format t "~&;; ~?~%" fmt args))
   (finish-output))
 
 (defun brief (v)
@@ -75,15 +79,47 @@
            finally (return ,count-var))))
 
 ;;; Unhandled conditions in any thread end up here instead of the debugger.
+(defvar *sf-main-thread* nil "The thread running RUN-SOCKET-FUZZ.")
+
 (defun unhandled-hook (c hook)
   (declare (ignore hook))
-  (let ((thread sb-thread:*current-thread*))
-    (sb-thread:with-recursive-lock (*sf-lock*)
-      (push (list (sb-thread:thread-name thread) (type-of c)
-                  (ignore-errors (princ-to-string c)))
+  ;; Nothing here may signal: an error inside the hook re-enters the debugger.
+  ;; (BT2:CURRENT-THREAD can: bordeaux-threads asserts that the thread has its
+  ;; wrapper, which a thread that failed while starting may not have.)
+  (let ((thread (ignore-errors (zmtp::current-thread))))
+    (bt2:with-recursive-lock-held (*sf-lock*)
+      (push (list (or (ignore-errors (zmtp::thread-name thread)) "?") (type-of c)
+                  (ignore-errors (let ((*print-readably* nil)) (princ-to-string c)))
+                  (ignore-errors (with-output-to-string (o)
+                                   (let ((*print-readably* nil)) (print-backtrace o 25))))
+                  *sf-ctx*)
             *sf-unhandled*))
-    (unless (eq thread (sb-thread:main-thread))
-      (sb-thread:abort-thread))))
+    (unless (eq thread *sf-main-thread*)
+      ;; End the thread.  A thread's ABORT restart does that on SBCL, CCL and ECL.
+      (let ((abort (find-restart 'abort)))
+        (when abort (invoke-restart abort))))))
+
+(defmacro with-unhandled-hook (() &body body)
+  "Run BODY with UNHANDLED-HOOK as the debugger hook of every thread, including
+threads started meanwhile."
+  `(let ((old-hook *debugger-hook*)
+         #+sbcl (old-sbcl-hook sb-ext:*invoke-debugger-hook*)
+         #+ccl (old-batch ccl::*batch-flag*)
+         (old-bindings bt2:*default-special-bindings*))
+     (setf *sf-main-thread* (bt2:current-thread)
+           *debugger-hook* #'unhandled-hook
+           ;; New threads do not see the global value on ECL: bind it in each.
+           bt2:*default-special-bindings* (acons '*debugger-hook* #'unhandled-hook
+                                                 bt2:*default-special-bindings*))
+     ;; SBCL runs its own hook first (and --non-interactive's would exit).
+     #+sbcl (setf sb-ext:*invoke-debugger-hook* #'unhandled-hook)
+     ;; CCL in --batch mode exits on an unhandled error without consulting the hook.
+     #+ccl (setf ccl::*batch-flag* nil)
+     (unwind-protect (progn ,@body)
+       (setf *debugger-hook* old-hook
+             bt2:*default-special-bindings* old-bindings)
+       #+sbcl (setf sb-ext:*invoke-debugger-hook* old-sbcl-hook)
+       #+ccl (setf ccl::*batch-flag* old-batch))))
 
 ;;; ------------------------------------------------------------------
 ;;; Random data
@@ -393,12 +429,12 @@ wrong byte, and alists with duplicate keys."
       (zmtp:context-term ctx :timeout 1000))))
 
 (defun section-trie (seed seconds iterations)
-  (let ((rs (sb-ext:seed-random-state (+ seed 1)))
+  (let ((rs (seeded (+ seed 1)))
         (runs 0) (ops 0))
     (setf *sf-ctx* (format nil "trie seed=~D" seed))
     (with-budget (dl seconds iterations i)
       (let ((n (+ 20 (random 300 rs)))
-            (r (sb-ext:seed-random-state (random (ash 1 40) rs))))
+            (r (seeded (random (ash 1 40) rs))))
         (setf *sf-ctx* (format nil "trie seed=~D run=~D" seed i))
         (ecase (mod i 3)
           (0 (fuzz-trie-run r n))
@@ -486,7 +522,7 @@ FIFO per consumer, and no lost wakeups (every wait has a 5 s deadline)."
     (let ((producers
             (loop for p below np
                   collect (let ((p p))
-                            (sb-thread:make-thread
+                            (bt2:make-thread
                              (lambda ()
                                (dotimes (i n)
                                  (let ((item (cons p i)))
@@ -500,7 +536,7 @@ FIFO per consumer, and no lost wakeups (every wait has a 5 s deadline)."
           (consumers
             (loop for c below nc
                   collect (let ((c c))
-                            (sb-thread:make-thread
+                            (bt2:make-thread
                              (lambda ()
                                (loop
                                  (let ((item (zmtp::with-signaler-locked (rsig)
@@ -519,13 +555,13 @@ FIFO per consumer, and no lost wakeups (every wait has a 5 s deadline)."
                                          (t (push item (aref got c)))))))
                              :name "sfuzz consumer")))))
       (dolist (p producers)
-        (when (eq :timeout (sb-thread:join-thread p :default :timeout :timeout 20))
+        (unless (zmtp::join-thread-within p 20)
           (sfail "producer hang; ~A" desc)))
       (zmtp::with-signaler-locked (rsig)
         (setf done t)
         (zmtp::notify rsig))
       (dolist (c consumers)
-        (when (eq :timeout (sb-thread:join-thread c :default :timeout :timeout 20))
+        (unless (zmtp::join-thread-within c 20)
           (sfail "consumer hang; ~A" desc)))
       ;; Per consumer, each producer's items arrive in increasing order.
       (dotimes (c nc)
@@ -546,17 +582,17 @@ FIFO per consumer, and no lost wakeups (every wait has a 5 s deadline)."
       (* np n))))
 
 (defun section-queue (seed seconds iterations)
-  (let ((rs (sb-ext:seed-random-state (+ seed 2)))
+  (let ((rs (seeded (+ seed 2)))
         (ops 0) (items 0) (mt 0))
     (setf *sf-ctx* (format nil "queue seed=~D" seed))
     (with-budget (dl (* seconds 0.3) iterations i)
       (setf *sf-ctx* (format nil "queue seed=~D run=~D" seed i))
       (let ((n (+ 10 (random 200 rs))))
-        (fuzz-queue-run (sb-ext:seed-random-state (random (ash 1 40) rs)) n)
+        (fuzz-queue-run (seeded (random (ash 1 40) rs)) n)
         (incf ops n)))
     (with-budget (dl (* seconds 0.7) (and iterations (max 1 (floor iterations 5))) i)
       (setf *sf-ctx* (format nil "queue-mt seed=~D run=~D" seed i))
-      (incf items (fuzz-queue-threads (sb-ext:seed-random-state (random (ash 1 40) rs))))
+      (incf items (fuzz-queue-threads (seeded (random (ash 1 40) rs))))
       (incf mt))
     (note "queue: ~D single-threaded operations, ~D threaded runs moving ~D items" ops mt items)))
 
@@ -583,7 +619,7 @@ FIFO per consumer, and no lost wakeups (every wait has a 5 s deadline)."
     (:inproc (format nil "inproc://sfuzz-~D" (incf *ep-counter*)))
     (:tcp4 "tcp://127.0.0.1:*")
     (:tcp6 "tcp://[::1]:*")
-    (:ipc (format nil "ipc:///tmp/zmtp-sfuzz-~D-~D.sock" (sb-posix:getpid) (incf *ep-counter*)))))
+    (:ipc (format nil "ipc:///tmp/zmtp-sfuzz-~D-~D.sock" (zmtp-tests::getpid) (incf *ep-counter*)))))
 
 (defun transports ()
   (append '(:inproc :tcp4 :ipc) (and (ipv6-available-p) '(:tcp6))))
@@ -626,7 +662,7 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
                     (if tag (append m (list (octs tag (ldb (byte 8 8) i) (ldb (byte 8 0) i)))) m)))))
 
 (defun spawn-sender (sock msgs)
-  (sb-thread:make-thread
+  (bt2:make-thread
    (lambda ()
      (handler-case (progn (dolist (m msgs) (zmtp:send-multipart sock m)) :done)
        ((or zmtp:terminated zmtp:socket-closed) () :stopped)
@@ -634,9 +670,10 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
    :name "sfuzz sender"))
 
 (defun join (thread &optional (timeout 15))
-  (let ((r (sb-thread:join-thread thread :default :timeout :timeout timeout)))
-    (when (eq r :timeout) (sfail "thread ~A did not finish within ~Ds" (sb-thread:thread-name thread) timeout))
-    r))
+  "Wait up to TIMEOUT seconds for THREAD to end.  Returns T if it did."
+  (or (zmtp::join-thread-within thread timeout)
+      (progn (sfail "thread ~A did not finish within ~Ds" (bt2:thread-name thread) timeout)
+             nil)))
 
 (defun recv-msg (s &optional timeout-ms)
   "A message, or :TIMEOUT."
@@ -941,7 +978,7 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
 
 (defun live-case (seed &key (term-timeout 3000))
   "Run the live-traffic case for SEED (as printed in a failure)."
-  (let* ((rs (sb-ext:seed-random-state seed))
+  (let* ((rs (seeded seed))
          (pattern (pick rs +live-patterns+))
          (tr (pick rs (if (eq pattern 'live-maxmsgsize) (remove :inproc (transports)) (transports))))
          (ctx (zmtp:make-context)))
@@ -957,9 +994,9 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
     pattern))
 
 (defun section-live (seed seconds iterations)
-  (let ((rs (sb-ext:seed-random-state (+ seed 3)))
+  (let ((rs (seeded (+ seed 3)))
         (counts (make-hash-table))
-        (threads-before (length (sb-thread:list-all-threads))))
+        (threads-before (length (bt2:all-threads))))
     (setf *sf-ctx* (format nil "live seed=~D" seed))
     ;; Empty messages are rejected.
     (let ((ctx (zmtp:make-context)))
@@ -972,7 +1009,7 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
     (with-budget (dl seconds iterations i)
       (incf (gethash (live-case (random (ash 1 40) rs)) counts 0)))
     (sleep 0.3)
-    (let ((after (length (sb-thread:list-all-threads))))
+    (let ((after (length (bt2:all-threads))))
       (setf *sf-ctx* (format nil "live seed=~D" seed))
       (scheck (<= after threads-before) "thread leak: ~D threads before live section, ~D after"
               threads-before after))
@@ -983,22 +1020,95 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
 ;;; ------------------------------------------------------------------
 ;;; Section 4: hostile peers
 
-(defun open-fd-count () (loop for fd below 4096 count (sb-unix:unix-fstat fd)))
+(defun fd-open-p (fd)
+  "True if FD is an open file descriptor: fcntl(F_GETFD) succeeds."
+  ;; fcntl is variadic, hence FOREIGN-FUNCALL-VARARGS (it matters on Apple arm64).
+  (>= (cffi:foreign-funcall-varargs "fcntl" (:int fd :int 1) :int) 0))
+
+(defun open-fd-count () (loop for fd below 4096 count (fd-open-p fd)))
 
 (defun endpoint-port (ep) (parse-integer ep :start (1+ (position #\: ep :from-end t))))
 
+;;; A hostile peer is a plain, non-blocking socket (a ZMTP::RAW-SOCKET) that it
+;;; writes to and reads from directly: no stream buffering, and every read or write
+;;; gives up with PEER-TIMEOUT after +PEER-TIMEOUT+ seconds without progress.
+
+(defconstant +peer-timeout+ 3)
+
+(define-condition peer-timeout (error) ()
+  (:report "hostile peer: no progress within the timeout"))
+
+(defun peer-wait (fd direction)
+  "Wait up to +PEER-TIMEOUT+ seconds for FD to be ready for DIRECTION; true if it is.
+ZMTP::WAIT-FD also returns false when poll(2) is interrupted (EINTR, frequent on
+CCL), so wait again until the deadline."
+  (let ((deadline (+ (now-ms) (* 1000 +peer-timeout+))))
+    (loop
+      (let ((left (- deadline (now-ms))))
+        (when (<= left 0) (return nil))
+        (when (zmtp::wait-fd fd direction (/ left 1000)) (return t))))))
+
 (defun raw-connect (ep)
-  "A raw stream to the zmtp endpoint EP (tcp or ipc).  Returns (values stream socket)."
-  (let ((sock (if (search "ipc://" ep)
-                  (let ((s (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
-                    (sb-bsd-sockets:socket-connect s (subseq ep 6))
-                    s)
-                  (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-                    (sb-bsd-sockets:socket-connect s #(127 0 0 1) (endpoint-port ep))
-                    s))))
-    (values (sb-bsd-sockets:socket-make-stream sock :input t :output t :element-type '(unsigned-byte 8)
-                                                    :buffering :full :timeout 3)
-            sock)))
+  "A raw connection to the zmtp endpoint EP (tcp or ipc).  Returns (values sock
+sock): the second value is what is closed, the first what is written to and read
+from (the same socket)."
+  ;; Non-blocking connect then wait: a blocking connect(2) can fail with EINTR
+  ;; (CCL's GC signals threads), leaving the connection half made.
+  (let* ((ipc (search "ipc://" ep))
+         (sock (zmtp::make-raw-socket (if ipc :local :inet)))
+         (fd (zmtp::raw-fd sock)))
+    (handler-bind ((error (lambda (c) (declare (ignore c)) (zmtp::raw-close sock))))
+      (zmtp::raw-nonblocking sock t)
+      (multiple-value-bind (done errno)
+          (zmtp::raw-connect sock (if ipc
+                                      (zmtp::make-sockaddr-un (subseq ep 6))
+                                      (zmtp::make-sockaddr #(127 0 0 1) (endpoint-port ep))))
+        (unless done
+          (unless (member errno (list zmtp::+einprogress+ zmtp::+eintr+))
+            (zmtp::os-fail "connect" errno))
+          (unless (peer-wait fd :output)
+            (error 'peer-timeout))
+          (let ((err (zmtp::getsockopt-int fd zmtp::+sol-socket+ zmtp::+so-error+)))
+            (unless (eql err 0)
+              (zmtp::os-fail "connect" (or err 0)))))))
+    (values sock sock)))
+
+(defun peer-write (sock bytes &key (start 0) (end (length bytes)))
+  "Write BYTES[START,END) to SOCK, waiting for room as needed."
+  (let ((bytes (coerce bytes '(simple-array (unsigned-byte 8) (*))))
+        (fd (zmtp::raw-fd sock)))
+    (loop while (< start end)
+          do (let ((n (zmtp::sys-write fd bytes :start start :end end)))
+               (if n
+                   (incf start n)
+                   (unless (peer-wait fd :output)
+                     (error 'peer-timeout)))))))
+
+(defun peer-write-byte (sock byte) (peer-write sock (octs byte)))
+
+(defun peer-read (sock buffer &key (start 0) (end (length buffer)))
+  "Read what is there (waiting for something) into BUFFER.  Returns the count, 0 at end of file."
+  (let ((fd (zmtp::raw-fd sock)))
+    (loop
+      (let ((n (zmtp::sys-read fd buffer :start start :end end)))
+        (when n (return n))
+        (unless (peer-wait fd :input)
+          (error 'peer-timeout))))))
+
+(defun peer-read-fully (sock buffer)
+  "Fill BUFFER unless the peer closes first.  Returns the count read."
+  (let ((pos 0))
+    (loop while (< pos (length buffer))
+          do (let ((n (peer-read sock buffer :start pos)))
+               (when (zerop n) (return))
+               (incf pos n)))
+    pos))
+
+(defun peer-shutdown-output (sock)
+  "shutdown(SHUT_WR): send FIN, keep reading."
+  (cffi:foreign-funcall "shutdown" :int (zmtp::raw-fd sock) :int 1 :int))
+
+(defun peer-close (sock) (zmtp::raw-close sock))
 
 (defun greeting () (zmtp::make-greeting "NULL" nil))
 (defun ready (type) (zmtp::encode-frame (zmtp::make-command "READY" (zmtp::encode-metadata (list (cons "Socket-Type" type)))) :command t))
@@ -1094,25 +1204,29 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
              (handler-case
                  (progn
                    (ecase mode
-                     (:all (write-sequence bytes st) (finish-output st))
+                     (:all (peer-write st bytes))
                      (:chunks (let ((pos 0))
                                 (loop while (< pos (length bytes))
                                       do (let ((n (min (- (length bytes) pos) (1+ (random 100 rs)))))
-                                           (write-sequence bytes st :start pos :end (+ pos n))
-                                           (finish-output st)
+                                           (peer-write st bytes :start pos :end (+ pos n))
                                            (incf pos n)
                                            (when (zerop (random 4 rs)) (sleep 0.001))))))
                      (:loris (loop for i below (min (length bytes) 150)
-                                   do (write-byte (aref bytes i) st) (finish-output st) (sleep 0.002))
+                                   do (peer-write-byte st (aref bytes i)) (sleep 0.002))
                       (when (> (length bytes) 150)
-                        (write-sequence bytes st :start 150) (finish-output st))))
+                        (peer-write st bytes :start 150))))
                    (ecase end
                      (:close nil)
                      (:linger (sleep 0.05))
-                     (:half (ignore-errors (sb-bsd-sockets:socket-shutdown sock :direction :output))
-                      (ignore-errors (loop repeat 100000 while (read-byte st nil nil))))))
+                     (:half (ignore-errors (peer-shutdown-output sock))
+                      ;; Read (up to 100000 octets) until the target closes.
+                      (ignore-errors
+                       (let ((buf (zmtp::make-octets 4096)))
+                         (loop with total = 0
+                               for n = (peer-read st buf)
+                               while (and (plusp n) (< (incf total n) 100000))))))))
                (error () nil))
-          (ignore-errors (sb-bsd-sockets:socket-close sock :abort t))))
+          (ignore-errors (peer-close sock))))
     (error () nil)))
 
 (defvar *marker* 0)
@@ -1160,32 +1274,45 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
            (error (e) (sfail "good peer check raised ~A: ~A" (type-of e) e) nil))
       (zmtp:context-term gctx :timeout 2000))))
 
+(defun context-thread-list (ctx)
+  (zmtp::with-mutex ((zmtp::context-mutex ctx)) (copy-list (zmtp::context-threads ctx))))
+
 (defun alive-context-threads (ctx)
-  (count-if #'sb-thread:thread-alive-p (sb-thread:with-mutex ((zmtp::context-mutex ctx)) (zmtp::context-threads ctx))))
+  (count-if #'zmtp::thread-alive-p (context-thread-list ctx)))
+
+(defun print-backtrace (stream frames)
+  "Print up to FRAMES frames of the current thread's stack to STREAM."
+  #+sbcl (sb-debug:print-backtrace :count frames :stream stream)
+  #+ccl (let ((*debug-io* stream) (*standard-output* stream))
+          (ccl:print-call-history :count frames :detailed-p nil))
+  ;; ECL: the interpreter's frame stack; only the functions' names, since printing
+  ;; a bytecoded function itself can recurse very deeply.
+  #+ecl (loop for i from (si::ihs-top) downto 1 repeat frames
+              do (let ((f (si::ihs-fun i)))
+                   (format stream "~&~S~%" (if (functionp f)
+                                               (nth-value 2 (function-lambda-expression f))
+                                               (type-of f)))))
+  #-(or sbcl ccl ecl) (format stream "(no backtrace on this Lisp)~%"))
 
 (defun thread-backtrace (thread &optional (frames 12))
   "A short backtrace of another THREAD, as a string (NIL if it cannot be had)."
-  (let ((result nil) (lock (sb-thread:make-mutex)) (cv (sb-thread:make-waitqueue)))
+  (let ((result nil))
     (ignore-errors
-     (sb-thread:interrupt-thread
+     (#+ecl mp:interrupt-process #-ecl bt2:interrupt-thread
       thread
       (lambda ()
-        (let ((s (with-output-to-string (o)
-                   (ignore-errors (sb-debug:print-backtrace :count frames :stream o)))))
-          (sb-thread:with-mutex (lock)
-            (setf result s)
-            (sb-thread:condition-broadcast cv)))))
-     (sb-thread:with-mutex (lock)
-       (loop with deadline = (+ (now-ms) 1000)
-             until (or result (> (now-ms) deadline))
-             do (sb-thread:condition-wait cv lock :timeout 0.2))))
+        (setf result (with-output-to-string (o)
+                       (ignore-errors (print-backtrace o frames))))))
+     (loop with deadline = (+ (now-ms) 1000)
+           until (or result (> (now-ms) deadline))
+           do (sleep 0.01)))
     result))
 
 (defun describe-context-threads (ctx)
   (with-output-to-string (o)
-    (dolist (th (sb-thread:with-mutex ((zmtp::context-mutex ctx)) (zmtp::context-threads ctx)))
-      (when (and (sb-thread:thread-alive-p th) (not (equal (sb-thread:thread-name th) "zmtp listener")))
-        (format o "~%  --- ~A:~%~A" (sb-thread:thread-name th) (thread-backtrace th))))))
+    (dolist (th (context-thread-list ctx))
+      (when (and (zmtp::thread-alive-p th) (not (equal (zmtp::thread-name th) "zmtp listener")))
+        (format o "~%  --- ~A:~%~A" (zmtp::thread-name th) (thread-backtrace th))))))
 
 (defun wait-threads (ctx limit &optional (ms 4000))
   (let ((deadline (+ (now-ms) ms)))
@@ -1194,8 +1321,8 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
           (sleep 0.02))))
 
 (defun section-hostile (seed seconds iterations)
-  (let* ((rs (sb-ext:seed-random-state (+ seed 4)))
-         (threads0 (length (sb-thread:list-all-threads)))
+  (let* ((rs (seeded (+ seed 4)))
+         (threads0 (length (bt2:all-threads)))
          (fds0 (open-fd-count))
          (attacks 0) (kinds (make-hash-table)))
     (setf *sf-ctx* (format nil "hostile seed=~D" seed))
@@ -1216,7 +1343,7 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
                     (base (alive-context-threads ctx)))
                (dotimes (k (if iterations 10 (+ 5 (random 15 rs))))
                  (let ((attack-seed (random (ash 1 40) rs)))
-                   (let ((ars (sb-ext:seed-random-state attack-seed)))
+                   (let ((ars (seeded attack-seed)))
                      (multiple-value-bind (kind bytes) (hostile-attack-bytes ars peer)
                        (let ((mode (pick ars '(:all :all :chunks :loris)))
                              (end (pick ars '(:close :linger :half))))
@@ -1225,7 +1352,8 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
                          (incf attacks) (incf (gethash kind kinds 0))
                          (if (eq mode :loris)
                              ;; The good peer must get through while the slow one dribbles.
-                             (let ((th (sb-thread:make-thread (lambda () (raw-send bytes ep ars :mode mode :end end)))))
+                             (let ((th (bt2:make-thread (lambda () (raw-send bytes ep ars :mode mode :end end))
+                                                        :name "sfuzz loris")))
                                (scheck (good-peer-check target ttype ep) "well-behaved peer failed during slow-loris attack")
                                (join th 20))
                              (progn
@@ -1245,14 +1373,14 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
                    (let ((during (alive-context-threads ctx)))
                      (scheck (good-peer-check target ttype ep) "well-behaved peer failed with ~D idle connections open" n)
                      (setf *sf-ctx* (format nil "~A (~D threads for ~D idle connections)" *sf-ctx* during n)))
-                   (dolist (c conns) (when (second c) (ignore-errors (sb-bsd-sockets:socket-close (second c) :abort t))))
+                   (dolist (c conns) (when (second c) (ignore-errors (peer-close (second c)))))
                    (let ((left (wait-threads ctx base)))
                      (scheck (<= left base) "~D threads left after closing ~D idle connections (baseline ~D):~A" left n base
                              (if (> left base) (describe-context-threads ctx) ""))))))
           (zmtp:context-term ctx :timeout 3000))))
     (setf *sf-ctx* (format nil "hostile seed=~D" seed))
     (sleep 0.3)
-    (let ((threads1 (length (sb-thread:list-all-threads)))
+    (let ((threads1 (length (bt2:all-threads)))
           (fds1 (open-fd-count)))
       (scheck (<= threads1 threads0) "thread leak: ~D threads before hostile section, ~D after" threads0 threads1)
       (scheck (<= fds1 (+ fds0 2)) "fd leak: ~D fds before hostile section, ~D after" fds0 fds1))
@@ -1260,12 +1388,14 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
           (loop for k being the hash-keys of kinds using (hash-value v) append (list k v)))))
 
 ;;; ------------------------------------------------------------------
-;;; Section 5: attacks that can take the whole process down, in a child SBCL
+;;; Section 5: attacks that can take the whole process down, in a child Lisp
 
 (defun repo-dir () (asdf:system-source-directory "zmtp"))
 
 (defun child-script (type)
-  (format nil "(asdf:load-system \"zmtp\")
+  (format nil "(require \"asdf\")
+(push ~S asdf:*central-registry*)
+(asdf:load-system \"zmtp\")
 (defvar *ctx* (zmtp:make-context))
 (defvar *s* (zmtp:make-socket *ctx* ~S :linger 0 :rcvtimeo 200))
 (format t \"ENDPOINT ~~A~~%\" (zmtp:bind *s* \"tcp://127.0.0.1:*\"))
@@ -1275,7 +1405,9 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
         do ~A))
 (format t \"CHILD-TIMEOUT~~%\")
 (finish-output)
+(uiop:quit 0)
 "
+          (repo-dir)
           type
           (if (eq type :pull)
               "(handler-case (let ((m (zmtp:recv-multipart *s*)))
@@ -1286,29 +1418,70 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
 
 (defstruct child process lines lock reader file)
 
-(defun start-child (type heap)
-  (let* ((file (format nil "/tmp/zmtp-sfuzz-child-~D-~D.lisp" (sb-posix:getpid) (incf *ep-counter*))))
+(defun child-command (heap-mb file)
+  "The command line running this Lisp implementation (the same executable and
+image as this one) with a heap of at most HEAP-MB megabytes, loading FILE."
+  #+sbcl (list (namestring sb-ext:*runtime-pathname*) "--core" (namestring sb-ext:*core-pathname*)
+               "--dynamic-space-size" (format nil "~DMB" heap-mb)
+               "--noinform" "--non-interactive" "--load" file)
+  #+ccl (list (ccl::kernel-path) "--image-name" (namestring ccl::*heap-image-name*)
+              "--heap-reserve" (princ-to-string (* heap-mb 1024 1024))
+              "--batch" "--load" file)
+  ;; ECL: argv[0], which (without a directory) is found on PATH as this one was.
+  #+ecl (list (si:argv 0) "--heap-size" (princ-to-string (* heap-mb 1024 1024)) "--load" file)
+  #-(or sbcl ccl ecl) (error "Don't know how to start a child ~A" (lisp-implementation-type)))
+
+(defun start-child (type heap-mb)
+  (let* ((file (format nil "/tmp/zmtp-sfuzz-child-~D-~D.lisp" (zmtp-tests::getpid) (incf *ep-counter*))))
     (with-open-file (o file :direction :output :if-exists :supersede)
       (write-string (child-script type) o))
-    (let* ((p (sb-ext:run-program "sbcl" (list "--dynamic-space-size" heap "--noinform" "--non-interactive"
-                                               "--load" file)
-                                  :search t :wait nil :output :stream :error :output :input nil
-                                  :directory (namestring (repo-dir))))
-           (c (make-child :process p :lines '() :lock (sb-thread:make-mutex) :file file)))
+    (let* ((p (uiop:launch-program (child-command heap-mb file)
+                                   :output :stream :error-output :output :input nil
+                                   :directory (namestring (repo-dir))))
+           (c (make-child :process p :lines '() :lock (zmtp::make-mutex "sfuzz child") :file file)))
       (setf (child-reader c)
-            (sb-thread:make-thread
+            (bt2:make-thread
              (lambda ()
                (ignore-errors
-                (loop for line = (read-line (sb-ext:process-output p) nil nil)
+                (loop for line = (read-line (uiop:process-info-output p) nil nil)
                       while line
-                      do (sb-thread:with-mutex ((child-lock c)) (push line (child-lines c))))))
+                      do (zmtp::with-mutex ((child-lock c)) (push line (child-lines c))))))
              :name "sfuzz child reader"))
       c)))
+
+(defun child-alive-p (c) (uiop:process-alive-p (child-process c)))
+
+(defun child-rss-mb (c)
+  "The child's resident set size in MB (from ps(1)), or NIL."
+  (ignore-errors
+   (let ((kb (parse-integer (uiop:run-program (list "ps" "-o" "rss=" "-p"
+                                                    (princ-to-string (uiop:process-info-pid (child-process c))))
+                                              :output :string)
+                            :junk-allowed t)))
+     (and kb (round kb 1024)))))
+
+(defun start-rss-monitor (c)
+  "Sample the child's size every 100 ms until the returned function is called;
+that function returns the largest size seen, in MB (NIL if none could be had).
+Not every Lisp enforces a heap limit (CCL's --heap-reserve is not a hard cap), so
+this is how a child that grows too large is caught everywhere."
+  (let* ((peak nil) (stop nil)
+         (th (bt2:make-thread
+              (lambda ()
+                (loop until stop
+                      do (let ((mb (child-rss-mb c)))
+                           (when (and mb (or (null peak) (> mb peak))) (setf peak mb)))
+                         (sleep 0.1)))
+              :name "sfuzz child rss")))
+    (lambda ()
+      (setf stop t)
+      (zmtp::join-thread-within th 3)
+      peak)))
 
 (defun child-wait-line (c prefix ms)
   (let ((deadline (+ (now-ms) ms)))
     (loop
-      (let ((line (sb-thread:with-mutex ((child-lock c))
+      (let ((line (zmtp::with-mutex ((child-lock c))
                     (find-if (lambda (l) (and (>= (length l) (length prefix)) (string= prefix l :end2 (length prefix))))
                              (child-lines c)))))
         (when line (return line))
@@ -1316,31 +1489,28 @@ With TAG, a final frame #(tag seq-hi seq-lo) identifies the sender and sequence.
         (sleep 0.02)))))
 
 (defun child-tail (c &optional (n 6))
-  (sb-thread:with-mutex ((child-lock c))
+  (zmtp::with-mutex ((child-lock c))
     (reverse (subseq (child-lines c) 0 (min n (length (child-lines c)))))))
 
 (defun stop-child (c)
   (let ((p (child-process c)))
-    (when (sb-ext:process-alive-p p)
-      (ignore-errors (sb-ext:process-kill p 9)))
-    (ignore-errors (sb-ext:process-wait p))
-    (sb-thread:join-thread (child-reader c) :default nil :timeout 3)
-    (ignore-errors (sb-ext:process-close p))
+    (when (uiop:process-alive-p p)
+      (ignore-errors (uiop:terminate-process p :urgent t)))
+    (ignore-errors (uiop:wait-process p))
+    (zmtp::join-thread-within (child-reader c) 3)
+    (ignore-errors (uiop:close-streams p))
     (ignore-errors (delete-file (child-file c)))))
 
 (defun raw-handshake (ep peer-type)
   (multiple-value-bind (st sock) (raw-connect ep)
-    (write-sequence (greeting) st)
-    (write-sequence (ready peer-type) st)
-    (finish-output st)
-    (let ((g (zmtp::make-octets 64)))
-      (read-sequence g st))
+    (peer-write st (cat (greeting) (ready peer-type)))
+    (peer-read-fully st (zmtp::make-octets 64))
     (values st sock)))
 
 (defun child-case (name type heap attack)
   "Start a child serving TYPE, run ATTACK (a function of the endpoint), then
 check the child is alive and still serves a well-behaved peer."
-  (setf *sf-ctx* (format nil "child ~A (heap ~A)" name heap))
+  (setf *sf-ctx* (format nil "child ~A (heap ~D MB)" name heap))
   (let ((c (start-child type heap))
         (t0 (now-ms)))
     (unwind-protect
@@ -1348,13 +1518,15 @@ check the child is alive and still serves a well-behaved peer."
                 (ep (and line (subseq line 9))))
            (if (null ep)
                (sfail "child did not start: ~S" (child-tail c))
-               (progn
+               (let ((rss0 (child-rss-mb c))
+                     (stop-monitor (start-rss-monitor c)))
                  (handler-case (funcall attack ep)
                    (error (e) (note "~A: attack ended with ~A" name e)))
                  (sleep 1)
-                 (let* ((gctx (zmtp:make-context))
+                 (let* ((peak (funcall stop-monitor))
+                        (gctx (zmtp:make-context))
                         (ok (unwind-protect
-                                 (when (sb-ext:process-alive-p (child-process c))
+                                 (when (child-alive-p c)
                                  (handler-case
                                      (ecase type
                                        (:pull (let ((g (mk gctx :push)))
@@ -1366,57 +1538,59 @@ check the child is alive and still serves a well-behaved peer."
                                                (listp (recv-msg g 5000)))))
                                    (error () nil)))
                               (zmtp:context-term gctx :timeout 2000))))
-                   (cond ((not (sb-ext:process-alive-p (child-process c)))
-                          (sb-thread:join-thread (child-reader c) :default nil :timeout 3)
+                   (cond ((not (child-alive-p c))
+                          (zmtp::join-thread-within (child-reader c) 3)
                           (sfail "child process DIED (exit ~A); last output: ~{~%    ~A~}"
-                                 (sb-ext:process-exit-code (child-process c))
+                                 (ignore-errors (uiop:wait-process (child-process c)))
                                  (let ((key (remove-if-not
                                              (lambda (l)
                                                (some (lambda (k) (search k l))
                                                      '("exhausted" "fatal error" "GC invariant" "Unhandled"
-                                                       "unhandled" "STACK" "game over" "MAP-SUBS")))
-                                             (reverse (sb-thread:with-mutex ((child-lock c)) (child-lines c))))))
+                                                       "unhandled" "STACK" "game over" "MAP-SUBS"
+                                                       "Error" "error" "memory" "Memory" "limit")))
+                                             (reverse (zmtp::with-mutex ((child-lock c)) (child-lines c))))))
                                    (subseq key 0 (min 8 (length key))))))
                          ((not ok)
                           (sfail "child alive but no longer serves a well-behaved peer; last output: ~S" (child-tail c)))
-                         (t (note "~A: child survived and still serves peers" name)))))))
+                         (t (note "~A: child survived and still serves peers (~@[~D~] MB, peak ~@[~D~] MB)"
+                                  name rss0 peak)))
+                   (scheck (or (null peak) (<= peak heap))
+                           "child grew to ~D MB (from ~@[~D~] MB), over its ~D MB heap" peak rss0 heap)))))
       (stop-child c)
       (note "~A: ~,1Fs" name (/ (- (now-ms) t0) 1000.0)))))
 
 (defun send-long-header (ep size &key (count 1))
   (let ((conns (loop repeat count
                      collect (multiple-value-bind (st sock) (raw-handshake ep "PUSH")
-                               (write-sequence (hdr 0 size) st)
-                               (write-sequence (octs 1 2 3) st)
-                               (finish-output st)
+                               (peer-write st (cat (hdr 0 size) (octs 1 2 3)))
                                (sleep 0.2)
                                (cons st sock)))))
     (sleep 1)
-    (dolist (c conns) (ignore-errors (sb-bsd-sockets:socket-close (cdr c) :abort t)))))
+    (dolist (c conns) (ignore-errors (peer-close (cdr c))))))
 
 (defun subscribe-and-leave (ep topic-size)
   (multiple-value-bind (st sock) (raw-handshake ep "SUB")
-    (zmtp::write-frame st (zmtp::make-command "SUBSCRIBE" (zmtp::make-octets topic-size)) :command t)
-    (finish-output st)
+    (peer-write st (zmtp::encode-frame (zmtp::make-command "SUBSCRIBE" (zmtp::make-octets topic-size))
+                                       :command t))
     (sleep 0.5)                         ; the PUB applies subscriptions when it next sends
-    (sb-bsd-sockets:socket-close sock :abort t)))
+    (peer-close sock)))
 
 (defun section-child (seed)
   (declare (ignore seed))
   (let ((t0 (now-ms)))
     ;; Controls: these must pass, or the harness is broken.
-    (child-case "control: long frame declaring 2^62 octets" :pull "512MB"
+    (child-case "control: long frame declaring 2^62 octets" :pull 512
                 (lambda (ep) (send-long-header ep (ash 1 62))))
-    (child-case "control: 100-octet subscription, then disconnect" :pub "512MB"
+    (child-case "control: 100-octet subscription, then disconnect" :pub 512
                 (lambda (ep) (subscribe-and-leave ep 100)))
     ;; Suspected remote DoS.
-    (child-case "long frame declaring 2^40 octets after NULL handshake" :pull "512MB"
+    (child-case "long frame declaring 2^40 octets after NULL handshake" :pull 512
                 (lambda (ep) (send-long-header ep (ash 1 40))))
-    (child-case "three connections each declaring 200 MB frames" :pull "512MB"
+    (child-case "three connections each declaring 200 MB frames" :pull 512
                 (lambda (ep) (send-long-header ep (* 200 1000 1000) :count 3)))
-    (child-case "20000-octet subscription, then disconnect (recursive MAP-SUBS)" :pub "512MB"
+    (child-case "20000-octet subscription, then disconnect (recursive MAP-SUBS)" :pub 512
                 (lambda (ep) (subscribe-and-leave ep 20000)))
-    (child-case "3 MB subscription topic (trie amplification)" :pub "512MB"
+    (child-case "3 MB subscription topic (trie amplification)" :pub 512
                 (lambda (ep) (subscribe-and-leave ep (* 3 1000 1000))))
     (note "child: 6 cases in ~,1Fs" (/ (- (now-ms) t0) 1000.0))))
 
@@ -1429,13 +1603,12 @@ check the child is alive and still serves a well-behaved peer."
 (ignored when ITERATIONS is given); the child-process section adds ~30-50 s.
 CHILD NIL skips it.  Returns the failure count."
   (let ((*sf-failures* 0)
-        (old-hook sb-ext:*invoke-debugger-hook*)
         (t0 (now-ms)))
     (setf *sf-unhandled* '())
-    (format t "~&;; zmtp socket fuzz, seed ~D~@[, iterations ~D~]~%" seed iterations)
+    (format t "~&;; zmtp socket fuzz (~A), seed ~D~@[, iterations ~D~]~%"
+            (lisp-implementation-type) seed iterations)
     (finish-output)
-    (setf sb-ext:*invoke-debugger-hook* #'unhandled-hook)
-    (unwind-protect
+    (with-unhandled-hook ()
          (flet ((run (name fn)
                   (handler-case (funcall fn)
                     (error (e) (sfail "section ~A crashed: ~A: ~A" name (type-of e) e)))))
@@ -1443,11 +1616,11 @@ CHILD NIL skips it.  Returns the failure count."
            (run "queue" (lambda () (section-queue seed (* seconds 0.08) iterations)))
            (run "live" (lambda () (section-live seed (* seconds 0.40) iterations)))
            (run "hostile" (lambda () (section-hostile seed (* seconds 0.20) iterations)))
-           (when child (run "child" (lambda () (section-child seed)))))
-      (setf sb-ext:*invoke-debugger-hook* old-hook))
+           (when child (run "child" (lambda () (section-child seed))))))
     (setf *sf-ctx* "unhandled conditions")
     (dolist (u (reverse *sf-unhandled*))
-      (sfail "thread ~S died with unhandled ~A: ~A" (first u) (second u) (third u)))
+      (sfail "thread ~S died with unhandled ~A: ~A~%  while: ~A~@[~%  backtrace:~%~A~]"
+             (first u) (second u) (third u) (fifth u) (fourth u)))
     (format t "~&;; zmtp socket fuzz done in ~,1Fs, seed ~D: ~D failure~:P~%"
             (/ (- (now-ms) t0) 1000.0) seed *sf-failures*)
     *sf-failures*))

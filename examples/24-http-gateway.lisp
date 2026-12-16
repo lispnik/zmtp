@@ -25,29 +25,30 @@
 ;;;;   with workers that say "ready" instead (the load-balancing broker pattern).
 ;;;;
 ;;;; Several HTTP clients connect at once, one of them sending its request in
-;;;; dribs and drabs, and each checks that it got its own answer.
+;;;; dribs and drabs, and each checks that it got its own answer.  The clients
+;;;; are STREAM sockets too: a STREAM socket that connects is a plain TCP client,
+;;;; as the stream-http example shows.
 
 (in-package #:zmtp-examples)
 
-(defun gw-http-get (port chunks)
+(defun gw-http-get (ctx port chunks)
   "Send CHUNKS (strings) to 127.0.0.1:PORT, pausing between them, and return the
-whole response.  A plain socket client: nothing ZeroMQ about it."
-  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-    (sb-bsd-sockets:socket-connect socket (sb-bsd-sockets:make-inet-address "127.0.0.1") port)
-    (let ((stream (sb-bsd-sockets:socket-make-stream socket :input t :output t
-                                                            :element-type 'character
-                                                            :external-format :latin-1
-                                                            :timeout 5)))
-      (unwind-protect
-           (progn (dolist (chunk chunks)
-                    (write-string chunk stream)
-                    (finish-output stream)
-                    (sleep 0.05))
-                  ;; HTTP/1.0: the response ends when the server closes the connection.
-                  (with-output-to-string (out)
-                    (loop for line = (read-line stream nil) while line
-                          do (write-line (string-right-trim '(#\Return) line) out))))
-        (close stream)))))
+whole response.  Plain TCP through a STREAM socket: nothing ZeroMQ on the wire."
+  (zmtp:with-socket (client ctx :stream :rcvtimeo 5000)
+    (zmtp:connect client (format nil "tcp://127.0.0.1:~D" port))
+    ;; The connection is announced as (id ""); the id addresses the server.
+    (let ((server (first (zmtp:recv-multipart client))))
+      (dolist (chunk chunks)
+        (zmtp:send-multipart client (list server chunk))
+        (sleep 0.05))
+      ;; HTTP/1.0: the response ends when the server closes the connection,
+      ;; which arrives as (id "").
+      (remove #\Return
+              (with-output-to-string (out)
+                (loop for (nil data) = (zmtp:recv-multipart client)
+                      until (zerop (length data))
+                      do (write-string (babel:octets-to-string data :encoding :latin-1)
+                                       out)))))))
 
 (defun gw-handle (request worker)
   "The worker's job: turn the text of an HTTP request into (status body)."
@@ -69,9 +70,9 @@ whole response.  A plain socket client: nothing ZeroMQ about it."
          (worker-endpoint (zmtp:bind backend "inproc://http-workers"))
          (end-of-headers (coerce '(13 10 13 10) '(vector (unsigned-byte 8))))
          (threads '()))
-    (labels ((spawn (name fn) (push (sb-thread:make-thread fn :name name) threads))
+    (labels ((spawn (name fn) (push (bt2:make-thread fn :name name) threads))
              (name (id) (format nil "~{~2,'0X~}" (coerce id 'list)))
-             (octets->string (octets) (sb-ext:octets-to-string octets :external-format :latin-1))
+             (octets->string (octets) (babel:octets-to-string octets :encoding :latin-1))
              (respond (id status body)
                (zmtp:send-multipart
                 http (list id (format nil "HTTP/1.0 ~A~C~CContent-Type: text/plain~C~C~
@@ -146,12 +147,12 @@ whole response.  A plain socket client: nothing ZeroMQ about it."
                                      ,(format nil "host~A~A" crlf crlf))))
              (clients (loop for (path nil . chunks) in requests
                             collect (let ((chunks chunks))
-                                      (sb-thread:make-thread
+                                      (bt2:make-thread
                                        (lambda ()
-                                         (handler-case (gw-http-get port chunks)
+                                         (handler-case (gw-http-get ctx port chunks)
                                            (error (e) (format nil "client failed: ~A" e))))
                                        :name path))))
-             (responses (mapcar #'sb-thread:join-thread clients))
+             (responses (mapcar #'bt2:join-thread clients))
              (all-right t))
         (loop for (path expected) in requests
               for response in responses
@@ -163,5 +164,5 @@ whole response.  A plain socket client: nothing ZeroMQ about it."
                  (unless right (setf all-right nil)))
         ;; Shut down: CONTEXT-TERM wakes the gateway and the workers with ZMTP:TERMINATED.
         (zmtp:context-term ctx)
-        (mapc #'sb-thread:join-thread threads)
+        (mapc #'bt2:join-thread threads)
         all-right))))

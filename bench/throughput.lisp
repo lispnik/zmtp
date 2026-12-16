@@ -1,6 +1,8 @@
 ;;;; bench/throughput.lisp -- rough PUSH->PULL throughput per transport, and CURVE
 ;;;;
 ;;;;   sbcl --non-interactive --eval '(asdf:load-system "zmtp")' --load bench/throughput.lisp
+;;;;
+;;;; (or the same with ccl --batch or ecl, which need a final (uiop:quit) to exit).
 
 (defun bench (endpoint n size &key curve)
   (multiple-value-bind (server-public server-secret) (zmtp:curve-keypair)
@@ -17,10 +19,10 @@
             (zmtp:connect push (zmtp:bind pull endpoint))
             (let* ((payload (make-array size :element-type '(unsigned-byte 8) :initial-element 7))
                    (start (get-internal-real-time))
-                   (sender (sb-thread:make-thread
+                   (sender (bt2:make-thread
                             (lambda () (dotimes (i n) (zmtp:send push payload))))))
               (dotimes (i n) (zmtp:recv pull))
-              (sb-thread:join-thread sender)
+              (bt2:join-thread sender)
               (let ((secs (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
                 (format t "~28A~:[      ~;CURVE ~] ~7D x ~5D B: ~10:D msg/s ~8,1F MB/s~%"
                         endpoint curve n size (round n secs) (/ (* n size) secs 1e6))))))))))

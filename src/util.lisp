@@ -52,13 +52,19 @@
   (etypecase x
     (null (make-octets 0))
     (octets x)
-    (string (sb-ext:string-to-octets x :external-format :utf-8))
+    (string (babel:string-to-octets x :encoding :utf-8))
     (sequence (let ((v (make-octets (length x))))
                 (replace v x)
                 v))))
 
-(defun octets-to-string (v)
-  (sb-ext:octets-to-string v :external-format :utf-8))
+(defun octets-to-string (v &key (start 0) (end (length v)) replace-invalid)
+  "Decode UTF-8 octets.  With REPLACE-INVALID, bad sequences become #\\? instead of
+signalling an error."
+  (if replace-invalid
+      (let ((babel-encodings:*suppress-character-coding-errors* t))
+        (substitute #\? (code-char #xFFFD)
+                    (babel:octets-to-string v :start start :end end :encoding :utf-8)))
+      (babel:octets-to-string v :start start :end end :encoding :utf-8)))
 
 (defun octets= (a b)
   (and (= (length a) (length b))
@@ -120,8 +126,8 @@
 
 (defstruct (signaler (:constructor make-signaler (&optional name)))
   (name nil)
-  (mutex (sb-thread:make-mutex :name "zmtp signaler"))
-  (cv (sb-thread:make-waitqueue))
+  (mutex (make-mutex "zmtp signaler"))
+  (cv (bt2:make-condition-variable))
   (generation 0 :type fixnum)
   (watchers '() :type list)
   (wakeup nil))                         ; a WAKEUP poked on every fire, or NIL
@@ -131,10 +137,10 @@
 
 (defun fire-signaler (s)
   (let (watchers)
-    (sb-thread:with-mutex ((signaler-mutex s))
+    (with-mutex ((signaler-mutex s))
       (setf (signaler-generation s)
             (logand (1+ (signaler-generation s)) most-positive-fixnum))
-      (sb-thread:condition-broadcast (signaler-cv s))
+      (bt2:condition-broadcast (signaler-cv s))
       (setf watchers (signaler-watchers s)))
     (dolist (w watchers)
       (fire-signaler w))
@@ -157,23 +163,23 @@
 (defmacro with-signaler-locked ((s) &body body)
   "Hold S's mutex for BODY; notifications raised inside are fired after release."
   `(with-deferred-signals
-     (sb-thread:with-mutex ((signaler-mutex ,s))
+     (with-mutex ((signaler-mutex ,s))
        ,@body)))
 
 (defun add-watcher (s watcher)
-  (sb-thread:with-mutex ((signaler-mutex s))
+  (with-mutex ((signaler-mutex s))
     (push watcher (signaler-watchers s))))
 
 (defun remove-watcher (s watcher)
-  (sb-thread:with-mutex ((signaler-mutex s))
+  (with-mutex ((signaler-mutex s))
     (setf (signaler-watchers s) (delete watcher (signaler-watchers s) :test #'eq))))
 
 (defun %condition-wait (s seconds)
-  (let ((mutex (signaler-mutex s)))
-    (unless (sb-thread:condition-wait (signaler-cv s) mutex :timeout seconds)
-      ;; On timeout SBCL may return without the mutex held.
-      (unless (sb-thread:holding-mutex-p mutex)
-        (sb-thread:grab-mutex mutex)))))
+  ;; Returns with the mutex held, whether woken or timed out.
+  (if seconds
+      (bt2:condition-wait (signaler-cv s) (signaler-mutex s) :timeout seconds)
+      (bt2:condition-wait (signaler-cv s) (signaler-mutex s)))
+  (ensure-lock-held (signaler-mutex s)))
 
 (defun signaler-wait (s predicate deadline)
   "Must be called with S's mutex held.  Repeatedly evaluates PREDICATE and
@@ -187,9 +193,9 @@ notifications are flushed (with the mutex temporarily released) before sleeping.
         (let ((pending *deferred-signals*)
               (mutex (signaler-mutex s)))
           (setf *deferred-signals* '())
-          (sb-thread:release-mutex mutex)
+          (bt2:release-lock mutex)
           (unwind-protect (mapc #'fire-signaler pending)
-            (sb-thread:grab-mutex mutex)))
+            (bt2:acquire-lock mutex)))
         (let ((remaining (and deadline (- deadline (now-ms)))))
           (when (and remaining (<= remaining 0))
             (return nil))
@@ -203,9 +209,6 @@ notifications are flushed (with the mutex temporarily released) before sleeping.
        (debug-log "~A: ~A" ,label e)
        nil)))
 
-(defun spawn (name fn)
-  (sb-thread:make-thread fn :name name))
-
 ;;; Wakeup pipes: a file descriptor that becomes readable when a signaler fires,
 ;;; so that code outside Lisp's condition variables (an event loop, poll(2)) can
 ;;; wait for it.  The pipe holds at most one byte -- PENDING says whether it is
@@ -215,60 +218,33 @@ notifications are flushed (with the mutex temporarily released) before sleeping.
   read-fd write-fd
   (pending nil)
   (closed nil)
-  (mutex (sb-thread:make-mutex :name "zmtp wakeup")))
+  (mutex (make-mutex "zmtp wakeup")))
 
 (defun make-wakeup ()
-  (multiple-value-bind (r w) (sb-unix:unix-pipe)
-    (unless r
-      (zerror 'invalid-argument "pipe() failed: ~A" (sb-int:strerror w)))
+  (multiple-value-bind (r w) (handler-case (sys-pipe)
+                              (os-error (c) (zerror 'invalid-argument "~A" c)))
     (%make-wakeup r w)))
 
 (defparameter +wakeup-byte+ (make-array 1 :element-type '(unsigned-byte 8) :initial-element 1))
 
 (defun wakeup-poke (w)
   "Make W's read end readable (if it is not already)."
-  (sb-thread:with-mutex ((wakeup-mutex w))
+  (with-mutex ((wakeup-mutex w))
     (unless (or (wakeup-pending w) (wakeup-closed w))
       (setf (wakeup-pending w) t)
-      (sb-unix:unix-write (wakeup-write-fd w) +wakeup-byte+ 0 1))))
+      (ignore-errors (sys-write (wakeup-write-fd w) +wakeup-byte+)))))
 
 (defun wakeup-drain (w)
   "Make W's read end unreadable again."
-  (sb-thread:with-mutex ((wakeup-mutex w))
+  (with-mutex ((wakeup-mutex w))
     (when (and (wakeup-pending w) (not (wakeup-closed w)))
       (let ((buf (make-array 1 :element-type '(unsigned-byte 8))))
-        (sb-sys:with-pinned-objects (buf)
-          (sb-unix:unix-read (wakeup-read-fd w) (sb-sys:vector-sap buf) 1)))
+        (ignore-errors (sys-read (wakeup-read-fd w) buf)))
       (setf (wakeup-pending w) nil))))
 
 (defun wakeup-close (w)
-  (sb-thread:with-mutex ((wakeup-mutex w))
+  (with-mutex ((wakeup-mutex w))
     (unless (wakeup-closed w)
       (setf (wakeup-closed w) t)
-      (sb-unix:unix-close (wakeup-read-fd w))
-      (sb-unix:unix-close (wakeup-write-fd w)))))
-
-;;; poll(2) over raw file descriptors
-
-(defconstant +pollin+ 1)
-(defconstant +pollout+ 4)
-(defconstant +pollerr+ 8)
-(defconstant +pollhup+ 16)
-(defconstant +pollnval+ 32)
-
-(defun os-poll (fds timeout-ms)
-  "FDS is a list of (fd . mask) using the +POLL...+ bits.  Waits up to TIMEOUT-MS
-(-1 = forever) and returns the list of revents masks, in order (all 0 on timeout
-or EINTR)."
-  (let* ((n (length fds))
-         (buf (make-array (* 8 (max n 1)) :element-type '(unsigned-byte 8) :initial-element 0)))
-    (sb-sys:with-pinned-objects (buf)
-      (let ((sap (sb-sys:vector-sap buf)))
-        (loop for (fd . mask) in fds for off from 0 by 8
-              do (setf (sb-sys:signed-sap-ref-32 sap off) fd
-                       (sb-sys:sap-ref-16 sap (+ off 4)) mask))
-        (sb-alien:alien-funcall
-         (sb-alien:extern-alien "poll" (function sb-alien:int sb-sys:system-area-pointer
-                                                 sb-alien:unsigned-int sb-alien:int))
-         sap n timeout-ms)
-        (loop for i below n collect (sb-sys:sap-ref-16 sap (+ (* 8 i) 6)))))))
+      (sys-close (wakeup-read-fd w))
+      (sys-close (wakeup-write-fd w)))))

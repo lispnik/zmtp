@@ -33,7 +33,7 @@
 (in-package #:zmtp-examples)
 
 (defun paranoid-pirate-text (octets)
-  (sb-ext:octets-to-string octets :external-format :utf-8))
+  (babel:octets-to-string octets :encoding :utf-8))
 
 (defun paranoid-pirate (&key (workers '("worker-A" "worker-B" "worker-C"))
                              (crasher "worker-B") (clients 3) (requests 2))
@@ -44,9 +44,9 @@
                                     :heartbeat-ivl 250 :heartbeat-timeout 1000))
          (client-endpoint (zmtp:bind frontend "tcp://127.0.0.1:*"))
          (worker-endpoint (zmtp:bind backend "tcp://127.0.0.1:*"))
-         (all-ready (sb-thread:make-semaphore))
+         (all-ready (bt2:make-semaphore))
          (threads '()))
-    (flet ((spawn (name fn) (push (sb-thread:make-thread fn :name name) threads)))
+    (flet ((spawn (name fn) (push (bt2:make-thread fn :name name) threads)))
       ;; The broker.
       (spawn
        "broker"
@@ -87,7 +87,7 @@
                            ((string= (paranoid-pirate-text (second frames)) "READY")
                             (format t "~&broker: ~A is ready~%" worker)
                             (setf idle (append idle (list worker)))
-                            (sb-thread:signal-semaphore all-ready))
+                            (bt2:signal-semaphore all-ready))
                            ;; [worker ""]: a :router-notify event, the worker
                            ;; connecting or, if it was connected, disconnecting.
                            ((not (gethash worker connected))
@@ -136,12 +136,12 @@
       ;; Start the clients once every worker has said READY, so that each one gets
       ;; a share of the first jobs, the crasher included.
       (dotimes (i (length workers))
-        (sb-thread:wait-on-semaphore all-ready :timeout 10))
+        (bt2:wait-on-semaphore all-ready :timeout 10))
       (let* ((results (make-array clients :initial-element nil))
              (client-threads
                (loop for c below clients
                      collect (let ((c c))
-                               (sb-thread:make-thread
+                               (bt2:make-thread
                                 (lambda ()
                                   ;; :rcvtimeo only so the example can't hang if
                                   ;; something goes wrong; the broker should
@@ -160,9 +160,9 @@
                                                            (format t "~&client ~D: no answer!~%" c)
                                                            nil))))))
                                 :name (format nil "client ~D" c))))))
-        (mapc #'sb-thread:join-thread client-threads)
+        (mapc #'bt2:join-thread client-threads)
         ;; Wakes the broker and the workers with ZMTP:TERMINATED.
         (zmtp:context-term ctx)
-        (mapc #'sb-thread:join-thread threads)
+        (mapc #'bt2:join-thread threads)
         (every #'identity results)))))
 

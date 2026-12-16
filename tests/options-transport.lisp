@@ -16,11 +16,11 @@
 
 (defun closed-tcp-port ()
   "A loopback port nobody listens on (just released by a throwaway socket)."
-  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+  (let ((raw (tcp-socket)))
     (unwind-protect
-         (progn (sb-bsd-sockets:socket-bind raw #(127 0 0 1) 0)
-                (nth-value 1 (sb-bsd-sockets:socket-name raw)))
-      (sb-bsd-sockets:socket-close raw))))
+         (progn (raw-bind-tcp raw #(127 0 0 1) 0)
+                (raw-port raw))
+      (raw-close raw))))
 
 (defun pending-events (mon)
   "Every event already queued on MON (after a short quiet period), as keywords."
@@ -92,27 +92,27 @@
       (is (string= "pong" (recv-string req))))))
 
 (test buffer-sizes-and-tos-on-an-unconnected-tcp-socket
-  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+  (let ((raw (tcp-socket)))
     (unwind-protect
          (with-ctx ()
            (zmtp::apply-buffer-and-tos-options (sock :push :sndbuf 37000 :rcvbuf 41000 :tos #x28) raw)
-           (let ((fd (sb-bsd-sockets:socket-file-descriptor raw)))
+           (let ((fd (zmtp::raw-fd raw)))
              (is (buffer-size-p (zmtp::getsockopt-int fd zmtp::+sol-socket+ zmtp::+so-sndbuf+) 37000))
              (is (buffer-size-p (zmtp::getsockopt-int fd zmtp::+sol-socket+ zmtp::+so-rcvbuf+) 41000))
              (is (eql #x28 (zmtp::getsockopt-int fd zmtp::+ipproto-ip+ zmtp::+ip-tos+)))))
-      (sb-bsd-sockets:socket-close raw))))
+      (raw-close raw))))
 
 (test tos-on-ipv6-sets-traffic-class
   (let ((raw (ignore-errors
-              (make-instance 'sb-bsd-sockets:inet6-socket :type :stream :protocol :tcp))))
+              (tcp-socket :inet6))))
     (if (null raw)
         (skip "No IPv6 sockets on this host")
         (unwind-protect
              (with-ctx ()
                (zmtp::apply-buffer-and-tos-options (sock :push :tos #x48) raw)
-               (is (eql #x48 (zmtp::getsockopt-int (sb-bsd-sockets:socket-file-descriptor raw)
+               (is (eql #x48 (zmtp::getsockopt-int (zmtp::raw-fd raw)
                                                    zmtp::+ipproto-ipv6+ zmtp::+ipv6-tclass+))))
-          (sb-bsd-sockets:socket-close raw)))))
+          (raw-close raw)))))
 
 (test buffer-sizes-take-effect-on-ipc
   (with-ctx ()
@@ -129,19 +129,19 @@
           (is (buffer-size-p (zmtp::getsockopt-int fd zmtp::+sol-socket+ zmtp::+so-rcvbuf+) 29000)))))))
 
 (test default-buffer-sizes-leave-the-os-alone
-  (let ((a (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
-        (b (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+  (let ((a (tcp-socket))
+        (b (tcp-socket)))
     (unwind-protect
          (with-ctx ()
            (zmtp::apply-buffer-and-tos-options (sock :push) a)
-           (flet ((sockopt (raw name) (zmtp::getsockopt-int (sb-bsd-sockets:socket-file-descriptor raw)
+           (flet ((sockopt (raw name) (zmtp::getsockopt-int (zmtp::raw-fd raw)
                                                         zmtp::+sol-socket+ name)))
              (is (eql (sockopt a zmtp::+so-sndbuf+) (sockopt b zmtp::+so-sndbuf+)))
              (is (eql (sockopt a zmtp::+so-rcvbuf+) (sockopt b zmtp::+so-rcvbuf+)))
-             (is (eql 0 (zmtp::getsockopt-int (sb-bsd-sockets:socket-file-descriptor a)
+             (is (eql 0 (zmtp::getsockopt-int (zmtp::raw-fd a)
                                               zmtp::+ipproto-ip+ zmtp::+ip-tos+)))))
-      (sb-bsd-sockets:socket-close a)
-      (sb-bsd-sockets:socket-close b))))
+      (raw-close a)
+      (raw-close b))))
 
 ;;; :bindtodevice
 
@@ -155,7 +155,7 @@
        (signals zmtp:zmtp-error
          (bind (sock :pull :bindtodevice "nosuchif0") "tcp://127.0.0.1:*"))
        ;; Binding to the loopback interface needs root on Linux (CAP_NET_RAW).
-       (when (or (member :darwin *features*) (zerop (sb-posix:getuid)))
+       (when (or (member :darwin *features*) (zerop (getuid)))
          (let* ((device (if (member :darwin *features*) "lo0" "lo"))
                 (pull (sock :pull :bindtodevice device))
                 (pusher (sock :push :bindtodevice device))
@@ -202,7 +202,7 @@
   (if (not (zmtp::ipc-credentials-supported-p))
       (skip "No peer credentials on this OS")
       (with-ctx ()
-        (let* ((uid (sb-posix:getuid))
+        (let* ((uid (getuid))
                (pull (sock :pull :ipc-filter-uid (list (1+ uid))))
                (pmon (monitored pull))
                (ep (bind-fresh pull :ipc))
@@ -220,33 +220,31 @@
       (with-ctx ()
         (multiple-value-bind (uid gid pid)
             (let* ((pull (sock :pull)) (ep (bind-fresh pull :ipc))
-                   (raw (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
-              (unwind-protect
-                   (progn (sb-bsd-sockets:socket-connect raw (subseq ep 6))
-                          (zmtp::ipc-peer-credentials raw))
-                (sb-bsd-sockets:socket-close raw)))
-          (is (eql (sb-posix:getuid) uid))
-          (is (eql (sb-posix:getegid) gid))
+                   (raw (local-connect (subseq ep 6))))
+              (unwind-protect (zmtp::ipc-peer-credentials raw)
+                (raw-close raw)))
+          (is (eql (getuid) uid))
+          (is (eql (getegid) gid))
           (if (zmtp::ipc-pid-supported-p)
-              (is (eql (sb-posix:getpid) pid))
+              (is (eql (getpid) pid))
               (progn (is (null pid))
                      (signals zmtp:not-supported (sock :pull :ipc-filter-pid '(1))))))
         ;; Any one matching filter lets the peer in.
-        (let* ((pull (sock :pull :ipc-filter-uid (list (1+ (sb-posix:getuid)))
-                                 :ipc-filter-gid (list (sb-posix:getegid))))
+        (let* ((pull (sock :pull :ipc-filter-uid (list (1+ (getuid)))
+                                 :ipc-filter-gid (list (getegid))))
                (pusher (sock :push)))
           (connect pusher (bind-fresh pull :ipc))
           (send pusher "gid ok")
           (is (string= "gid ok" (recv-string pull))))
         (when (zmtp::ipc-pid-supported-p)
-          (let* ((pull (sock :pull :ipc-filter-pid (list (1+ (sb-posix:getpid)))))
+          (let* ((pull (sock :pull :ipc-filter-pid (list (1+ (getpid)))))
                  (pmon (monitored pull))
                  (ep (bind-fresh pull :ipc))
                  (pusher (sock :push :reconnect-ivl 20)))
             (connect pusher ep)
             (send pusher "pid check")
             (is (eq :accept-failed (first (car (last (events-until pmon :accept-failed))))))
-            (setf (socket-option pull :ipc-filter-pid) (list (sb-posix:getpid)))
+            (setf (socket-option pull :ipc-filter-pid) (list (getpid)))
             (is (string= "pid check" (recv-string pull))))))))
 
 ;;; :reconnect-stop

@@ -10,7 +10,7 @@
 (defun pair-signaling ()
   (zmtp:with-context (ctx)
     (flet ((stage (name receive-from send-to)
-             (sb-thread:make-thread
+             (bt2:make-thread
               (lambda ()
                 (zmtp:with-socket (in ctx :pair)
                   (zmtp:bind in receive-from)
@@ -30,5 +30,5 @@
             (zmtp:connect start "inproc://step1")
             (zmtp:send start "go"))
           (format t "~&main thread got: ~A~%" (zmtp:recv-string last-stage))
-          (mapc #'sb-thread:join-thread threads)
+          (mapc #'bt2:join-thread threads)
           t)))))

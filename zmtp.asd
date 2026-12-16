@@ -5,15 +5,17 @@
   :author "Matthew Kennedy <burnsidemk@gmail.com>"
   :license "MIT"
   :version "0.1.0"
-  :depends-on ("sb-bsd-sockets" "ironclad")
+  :depends-on ("cffi" "bordeaux-threads" "babel" "ironclad")
   :serial t
   :components ((:module "src"
                 :serial t
                 :components ((:file "package")
+                             (:file "sys")
                              (:file "util")
                              (:file "conditions")
                              (:file "z85")
                              (:file "x25519")
+                             (:file "x25519-16")
                              (:file "crypto")
                              (:file "wire")
                              (:file "mechanism")
@@ -28,11 +30,12 @@
 
 (asdf:defsystem "zmtp/tests"
   :description "Unit and integration tests for zmtp."
-  :depends-on ("zmtp" "fiveam" "sb-posix" "sb-bsd-sockets" "ironclad")
+  :depends-on ("zmtp" "fiveam" "cffi" "bordeaux-threads" "ironclad")
   :serial t
   :components ((:module "tests"
                 :serial t
                 :components ((:file "package")
+                             (:file "portable")
                              (:file "crypto")
                              (:file "wire")
                              (:file "mechanism")
@@ -52,7 +55,7 @@
 
 (asdf:defsystem "zmtp/interop"
   :description "Interoperability tests against libzmq (via pyzmq subprocess peers)."
-  :depends-on ("zmtp" "fiveam")
+  :depends-on ("zmtp" "fiveam" "babel" "uiop")
   :serial t
   :components ((:module "interop"
                 :serial t
@@ -64,7 +67,7 @@
 (asdf:defsystem "zmtp/examples"
   :description "Self-contained examples that teach the library one feature at a time.
 Load it and call e.g. (zmtp-examples:hello-world), or (zmtp-examples:run-all)."
-  :depends-on ("zmtp" "sb-posix")
+  :depends-on ("zmtp" "bordeaux-threads" "babel" "cffi" "uiop")
   :serial t
   :components ((:module "examples"
                 :serial t

@@ -11,40 +11,47 @@
 ;;;; - sending (routing-id data) writes the bytes; sending (routing-id "") closes
 ;;;;   that connection.
 ;;;;
-;;;; Here a STREAM socket serves one HTTP request to an ordinary TCP client.
+;;;; Here a STREAM socket serves one HTTP request to an ordinary TCP client.  The
+;;;; client is a STREAM socket too, since a STREAM socket that connects is just a
+;;;; plain TCP client; curl or a web browser would get the same answer.
 
 (in-package #:zmtp-examples)
 
-(defun http-get (host port path)
-  "A minimal HTTP client using plain sockets, with nothing ZeroMQ about it."
-  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-    (sb-bsd-sockets:socket-connect socket (sb-bsd-sockets:make-inet-address host) port)
-    (let ((stream (sb-bsd-sockets:socket-make-stream socket :input t :output t
-                                                            :element-type 'character
-                                                            :external-format :latin-1)))
-      (unwind-protect
-           (progn (format stream "GET ~A HTTP/1.0~C~CHost: ~A~C~C~C~C"
-                          path #\Return #\Linefeed host #\Return #\Linefeed #\Return #\Linefeed)
-                  (finish-output stream)
-                  (with-output-to-string (out)
-                    (loop for line = (read-line stream nil) while line
-                          do (write-line (string-right-trim '(#\Return) line) out))))
-        (close stream)))))
+(defun http-get (ctx host port path)
+  "A minimal HTTP/1.0 client: plain TCP through a STREAM socket, so nothing
+ZeroMQ goes over the wire."
+  (zmtp:with-socket (client ctx :stream :rcvtimeo 5000)    ; never wait forever
+    (zmtp:connect client (format nil "tcp://~A:~D" host port))
+    ;; A connecting STREAM socket also announces its connection as (id ""), and
+    ;; that id is how we address the server.
+    (let ((server (first (zmtp:recv-multipart client))))
+      (zmtp:send-multipart client
+                           (list server (format nil "GET ~A HTTP/1.0~C~CHost: ~A~C~C~C~C"
+                                                path #\Return #\Linefeed host
+                                                #\Return #\Linefeed #\Return #\Linefeed)))
+      ;; HTTP/1.0: the response ends when the server closes the connection, which
+      ;; arrives as (id "").
+      (remove #\Return
+              (with-output-to-string (out)
+                (loop for (nil data) = (zmtp:recv-multipart client)
+                      until (zerop (length data))
+                      do (write-string (babel:octets-to-string data :encoding :latin-1)
+                                       out)))))))
 
 (defun stream-http ()
   (zmtp:with-context (ctx)
     (zmtp:with-socket (server ctx :stream)
       (let* ((endpoint (zmtp:bind server "tcp://127.0.0.1:*"))
              (port (parse-integer endpoint :start (1+ (position #\: endpoint :from-end t))))
-             (client (sb-thread:make-thread (lambda () (http-get "127.0.0.1" port "/hello"))
-                                            :name "http client")))
+             (client (bt2:make-thread (lambda () (http-get ctx "127.0.0.1" port "/hello"))
+                                      :name "http client")))
         (loop
           (destructuring-bind (id data) (zmtp:recv-multipart server)
             (cond ((zerop (length data))
                    ;; A connect or disconnect notification.
                    (format t "~&server: connection event for peer ~A~%" id))
                   (t
-                   (let ((request (sb-ext:octets-to-string data :external-format :latin-1)))
+                   (let ((request (babel:octets-to-string data :encoding :latin-1)))
                      (format t "~&server: received ~S~%"
                              (subseq request 0 (position #\Return request)))
                      (let ((body "Hello from a ZeroMQ STREAM socket!"))
@@ -56,5 +63,5 @@
                      ;; HTTP/1.0: close the connection to end the response.
                      (zmtp:send-multipart server (list id ""))
                      (return))))))
-        (format t "~&client got:~%~A" (sb-thread:join-thread client))
+        (format t "~&client got:~%~A~&" (bt2:join-thread client))
         t))))

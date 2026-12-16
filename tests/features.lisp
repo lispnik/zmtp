@@ -144,9 +144,9 @@
 
 (defun ipv6-loopback-p ()
   (ignore-errors
-   (let ((raw (make-instance 'sb-bsd-sockets:inet6-socket :type :stream :protocol :tcp)))
-     (unwind-protect (progn (sb-bsd-sockets:socket-bind raw (sb-bsd-sockets:make-inet6-address "::1") 0) t)
-       (sb-bsd-sockets:socket-close raw)))))
+   (let ((raw (tcp-socket :inet6)))
+     (unwind-protect (progn (raw-bind-tcp raw (zmtp::parse-ipv6 "::1") 0) t)
+       (raw-close raw)))))
 
 (test ipv6-endpoint-parsing
   (is (equal '(:tcp "::1" 5555) (zmtp::parse-endpoint "tcp://[::1]:5555")))
@@ -210,12 +210,11 @@
   "An endpoint on a link-local loopback address, if this machine has one (macOS: fe80::1%lo0)."
   (ignore-errors
    (let ((index (zmtp::scope-index "lo0"))
-         (raw (make-instance 'sb-bsd-sockets:inet6-socket :type :stream :protocol :tcp)))
+         (raw (tcp-socket :inet6)))
      (unwind-protect
-          (and (zmtp::%sys-bind (sb-bsd-sockets:socket-file-descriptor raw)
-                                (zmtp::make-sockaddr (zmtp::parse-ipv6 "fe80::1") 0 index))
-               "tcp://[fe80::1%lo0]:*")
-       (sb-bsd-sockets:socket-close raw)))))
+          (progn (zmtp::raw-bind raw (zmtp::make-sockaddr (zmtp::parse-ipv6 "fe80::1") 0 index))
+                 "tcp://[fe80::1%lo0]:*")
+       (raw-close raw)))))
 
 (test scoped-ipv6-req-rep
   (let ((endpoint (link-local-loopback)))
@@ -424,6 +423,10 @@
 
 ;;; TCP keepalive
 
+(defun keepalive-on-p (raw)
+  "True if SO_KEEPALIVE is set on RAW."
+  (not (zerop (zmtp::getsockopt-int (zmtp::raw-fd raw) zmtp::+sol-socket+ zmtp::+so-keepalive+))))
+
 (test tcp-keepalive-options
   (with-ctx ()
     (let* ((rep (sock :rep :tcp-keepalive 1 :tcp-keepalive-idle 30
@@ -437,36 +440,36 @@
       (send rep "world")
       (is (string= "world" (recv-string req)))))
   ;; The options really reach the kernel.
-  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+  (let ((raw (tcp-socket)))
     (unwind-protect
          (with-ctx ()
            (let ((s (sock :push :tcp-keepalive 1 :tcp-keepalive-idle 33 :tcp-keepalive-cnt 4
                           :tcp-keepalive-intvl 7)))
              (zmtp::apply-tcp-options s raw)
-             (is (sb-bsd-sockets:sockopt-keep-alive raw))
+             (is (keepalive-on-p raw))
              (when zmtp::+tcp-keepalive-options+
                (is (eql 33 (zmtp::tcp-keepalive-option raw :idle)))
                (is (eql 4 (zmtp::tcp-keepalive-option raw :cnt)))
                (is (eql 7 (zmtp::tcp-keepalive-option raw :intvl))))))
-      (sb-bsd-sockets:socket-close raw)))
+      (raw-close raw)))
   ;; By default keepalive is on, so a peer that vanishes is noticed in ~2 minutes.
-  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+  (let ((raw (tcp-socket)))
     (unwind-protect
          (with-ctx ()
            (zmtp::apply-tcp-options (sock :push) raw)
-           (is (sb-bsd-sockets:sockopt-keep-alive raw))
+           (is (keepalive-on-p raw))
            (when zmtp::+tcp-keepalive-options+
              (is (eql 60 (zmtp::tcp-keepalive-option raw :idle)))
              (is (eql 6 (zmtp::tcp-keepalive-option raw :cnt)))
              (is (eql 10 (zmtp::tcp-keepalive-option raw :intvl)))))
-      (sb-bsd-sockets:socket-close raw)))
+      (raw-close raw)))
   ;; -1 leaves the OS setting (off) alone.
-  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+  (let ((raw (tcp-socket)))
     (unwind-protect
          (with-ctx ()
            (zmtp::apply-tcp-options (sock :push :tcp-keepalive -1) raw)
-           (is (not (sb-bsd-sockets:sockopt-keep-alive raw))))
-      (sb-bsd-sockets:socket-close raw))))
+           (is (not (keepalive-on-p raw))))
+      (raw-close raw))))
 
 ;;; Connection limit
 
@@ -492,15 +495,6 @@
 
 ;;; STREAM sockets
 
-(defun raw-tcp-client (endpoint)
-  "A plain TCP connection to ENDPOINT (tcp://127.0.0.1:port); returns (values stream raw)."
-  (let* ((port (parse-integer endpoint :start (1+ (position #\: endpoint :from-end t))))
-         (raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-    (sb-bsd-sockets:socket-connect raw #(127 0 0 1) port)
-    (values (sb-bsd-sockets:socket-make-stream raw :input t :output t
-                                                   :element-type '(unsigned-byte 8))
-            raw)))
-
 (defun read-all-octets (stream)
   (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (loop for b = (read-byte stream nil) while b do (vector-push-extend b out))
@@ -525,7 +519,7 @@
            (reply (str "HTTP/1.0 200 OK
 
 hello")))
-      (multiple-value-bind (client raw) (raw-tcp-client ep)
+      (let ((client (raw-tcp-client ep)))
         (unwind-protect
              (destructuring-bind (id empty) (recv-multipart server)
                (is (= 5 (length id)) "connection announced with a generated routing id")
@@ -539,21 +533,16 @@ hello")))
                (is (equalp reply (read-all-octets client)) "client reads the reply, then EOF")
                (is (equalp (list id (make-octets 0)) (recv-multipart server))
                    "disconnection announced"))
-          (sb-bsd-sockets:socket-close raw))))))
+          (close-raw-stream client))))))
 
 (test stream-socket-connects-to-raw-server
-  (let ((listener (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-    (setf (sb-bsd-sockets:sockopt-reuse-address listener) t)
-    (sb-bsd-sockets:socket-bind listener #(127 0 0 1) 0)
-    (sb-bsd-sockets:socket-listen listener 5)
+  (multiple-value-bind (listener port) (tcp-listen :reuse-address t)
     (unwind-protect
          (with-ctx ()
-           (let* ((port (nth-value 1 (sb-bsd-sockets:socket-name listener)))
-                  (s (sock :stream)))
+           (let ((s (sock :stream)))
              (connect s (format nil "tcp://127.0.0.1:~D" port))
-             (let* ((peer (sb-bsd-sockets:socket-accept listener))
-                    (st (sb-bsd-sockets:socket-make-stream peer :input t :output t
-                                                                :element-type '(unsigned-byte 8))))
+             (let* ((peer (raw-accept-wait listener))
+                    (st (raw-stream peer)))
                (unwind-protect
                     (destructuring-bind (id empty) (recv-multipart s)
                       (is (zerop (length empty)))
@@ -564,10 +553,10 @@ hello")))
                       (write-sequence (str "pong") st)
                       (finish-output st)
                       (is (equalp (str "pong") (recv-stream-data s id 4)))
-                      (sb-bsd-sockets:socket-close peer)
+                      (close-raw-stream st)
                       (is (equalp (list id (make-octets 0)) (recv-multipart s))))
-                 (ignore-errors (sb-bsd-sockets:socket-close peer))))))
-      (sb-bsd-sockets:socket-close listener))))
+                 (close-raw-stream st)))))
+      (raw-close listener))))
 
 (test stream-socket-errors
   (with-ctx ()
@@ -634,25 +623,24 @@ hello")))
 
 (test poll-mixes-sockets-and-file-descriptors
   (with-ctx ()
-    (multiple-value-bind (r w) (sb-unix:unix-pipe)
+    (multiple-value-bind (r w) (zmtp::sys-pipe)
       (unwind-protect
            (let* ((pull (sock :pull)) (ep (bind-fresh pull :inproc)) (push (sock :push)))
              (connect push ep)
              (let ((items (list (cons pull '(:pollin)) (cons r '(:pollin)))))
                (is (null (poll items :timeout 50)) "nothing ready: times out")
-               (sb-unix:unix-write w (octs 1) 0 1)
+               (zmtp::sys-write w (octs 1))
                (is (equal (list (cons r '(:pollin))) (poll items :timeout 1000)))
                (let ((buf (make-octets 1)))
-                 (sb-sys:with-pinned-objects (buf)
-                   (sb-unix:unix-read r (sb-sys:vector-sap buf) 1)))
+                 (zmtp::sys-read r buf :end 1))
                ;; A socket becoming ready wakes a poll that is blocked in poll(2).
-               (let ((sender (sb-thread:make-thread (lambda () (sleep 0.2) (send push "x")))))
+               (let ((sender (bt2:make-thread (lambda () (sleep 0.2) (send push "x")))))
                  (is (equal (list (cons pull '(:pollin))) (poll items :timeout 3000)))
-                 (sb-thread:join-thread sender))
+                 (zmtp::join-thread-within sender 3))
                (is (string= "x" (recv-string pull)))
                (is (equal (list (cons w '(:pollout))) (poll (list (cons w '(:pollout))) :timeout 0)))))
-        (sb-unix:unix-close r)
-        (sb-unix:unix-close w)))))
+        (zmtp::sys-close r)
+        (zmtp::sys-close w)))))
 
 ;;; ROUTER_HANDOVER, REQ_CORRELATE / REQ_RELAXED, XPUB_NODROP
 
@@ -742,7 +730,7 @@ hello")))
 the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
   (let ((rep (make-socket ctx :rep :linger 0)))
     (bind rep "inproc://zeromq.zap.01")
-    (sb-thread:make-thread
+    (bt2:make-thread
      (lambda ()
        (handler-case
            (loop
@@ -796,7 +784,7 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
       (connect producer front-ep)
       (connect consumer back-ep)
       (connect steer control-ep)
-      (let ((thread (sb-thread:make-thread
+      (let ((thread (bt2:make-thread
                      (lambda () (setf result (proxy front back :control control)))
                      :name "proxy")))
         (send producer "one")
@@ -813,7 +801,7 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
           (is (equal '(2 6 0 0 0 0 2 6) counts)
               "frontend: 2 in (6 octets), backend: 2 out"))
         (send steer "TERMINATE")
-        (sb-thread:join-thread thread :timeout 3)
+        (is-true (zmtp::join-thread-within thread 3) "the proxy returns")
         (is (eq :terminated result))))))
 
 ;;; Capabilities
@@ -919,8 +907,8 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
     (unwind-protect
          (let ((s (make-socket ctx :pull :linger 0)))
            (bind s "tcp://127.0.0.1:*")
-           (is (find-if (lambda (th) (eql 0 (search "orders/" (sb-thread:thread-name th))))
-                        (sb-thread:list-all-threads))))
+           (is (find-if (lambda (th) (eql 0 (search "orders/" (zmtp::thread-name th))))
+                        (bt2:all-threads))))
       (context-term ctx))))
 
 (test context-shutdown-wakes-calls-but-keeps-sockets-open
@@ -928,11 +916,11 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
          (pull (make-socket ctx :pull :linger 0))
          (result nil))
     (bind pull "inproc://shutdown")
-    (let ((thread (sb-thread:make-thread
+    (let ((thread (bt2:make-thread
                    (lambda () (handler-case (recv pull) (zmtp:terminated () (setf result :terminated)))))))
       (sleep 0.1)
       (zmtp:context-shutdown ctx)
-      (sb-thread:join-thread thread :default nil :timeout 2)
+      (zmtp::join-thread-within thread 2)
       (is (eq :terminated result) "a blocked RECV wakes with TERMINATED")
       (is (not (zmtp::socket-closed-p pull)) "the socket stays open")
       (signals zmtp:terminated (send pull "x"))

@@ -8,7 +8,10 @@
 ;;;;   (zmtp-examples:run-all)          ; every example, in order
 ;;;;
 ;;;; The examples use only zmtp's exported API, always with the ZMTP: prefix, so you
-;;;; can tell at a glance what comes from the library.
+;;;; can tell at a glance what comes from the library.  Everything else is portable
+;;;; Common Lisp: bordeaux-threads (BT2:) for threads, babel for turning octets
+;;;; into text, UIOP for child processes and, in the event-loop example, CFFI for
+;;;; a few OS calls.  They run on SBCL, Clozure CL and ECL.
 
 (defpackage #:zmtp-examples
   (:use #:cl)

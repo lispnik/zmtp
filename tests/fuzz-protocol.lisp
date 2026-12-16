@@ -19,7 +19,7 @@
 (defvar *failures* nil "Hash table: failure kind -> (count . first example).")
 
 (defun note-failure (kind fmt &rest args)
-  (sb-thread:with-mutex (*lock*)
+  (zmtp::with-mutex (*lock*)
     (let ((entry (gethash kind *failures*)))
       (if entry
           (incf (car entry))
@@ -31,18 +31,25 @@
 
 ;;; Running a target
 
+(defun bytes-consed ()
+  "Octets allocated so far by the whole Lisp (all threads)."
+  #+sbcl (sb-ext:get-bytes-consed)
+  #+ccl (ccl::total-bytes-allocated)
+  #+ecl (values (si:gc-stats t))
+  #-(or sbcl ccl ecl) 0)
+
 (defun run-target (kind thunk input)
   "Call THUNK.  Returns (values :ok value) or (values :rejected condition), and
 records a failure for anything else."
   (let ((start (get-internal-real-time))
-        (consed (sb-ext:get-bytes-consed)))
+        (consed (bytes-consed)))
     (multiple-value-bind (status value)
         (handler-case (values :ok (funcall thunk))
           ((or zmtp:zmtp-error end-of-file) (c) (values :rejected c))
           (error (c) (values :unclean c))
           (serious-condition (c) (values :fatal c)))
       (let ((ms (/ (- (get-internal-real-time) start) (/ internal-time-units-per-second 1000)))
-            (bytes (- (sb-ext:get-bytes-consed) consed)))
+            (bytes (- (bytes-consed) consed)))
         (case status
           (:unclean (note-failure (list kind :unclean (type-of value))
                                   "~A signalled ~S (~A) on ~S" kind (type-of value) value input))
@@ -358,26 +365,24 @@ must detect."
 (defparameter *protocol-targets*
   '(fuzz-frames fuzz-greeting fuzz-commands fuzz-metadata fuzz-z85 fuzz-boxes fuzz-handshake))
 
-(defun run-protocol-fuzz (&key (seed (get-universal-time)) (iterations 20000) (threads 8))
+(defun run-protocol-fuzz (&key (seed (get-universal-time)) (iterations #+sbcl 20000 #+ccl 1500 #-(or sbcl ccl) 800)
+                            (threads 8))
   "Run ITERATIONS rounds of every protocol target on each of THREADS threads,
-thread N seeded with SEED + N.  Prints a summary; returns the number of failure kinds."
-  (let ((*failures* (make-hash-table :test 'equal :synchronized t))
+thread N seeded with SEED + N.  Prints a summary; returns the number of failure kinds.
+The default (smaller on CCL and ECL, which are slower) takes about a minute."
+  (let ((*failures* (zmtp::make-synchronized-hash-table :test 'equal))
         (start (get-internal-real-time)))
     (format t "~&;; zmtp protocol fuzz: seed ~D, ~D threads x ~D iterations~%" seed threads iterations)
     (let ((failures *failures*))
-      (mapc #'sb-thread:join-thread
-            (loop for tid below threads
-                  collect (let ((tid tid))
-                            (sb-thread:make-thread
-                             (lambda ()
-                               (let ((*failures* failures)
-                                     (rs (sb-ext:seed-random-state (+ seed tid))))
-                                 (dotimes (i iterations)
-                                   (dolist (target *protocol-targets*)
-                                     (handler-case (funcall target rs)
-                                       (serious-condition (c)
-                                         (note-failure (list target :harness (type-of c)) "~A escaped: ~A" target c)))))))
-                             :name "protocol fuzz")))))
+      (run-threads threads "protocol fuzz"
+                   (lambda (tid)
+                     (let ((*failures* failures)
+                           (rs (seeded (+ seed tid))))
+                       (dotimes (i iterations)
+                         (dolist (target *protocol-targets*)
+                           (handler-case (funcall target rs)
+                             (serious-condition (c)
+                               (note-failure (list target :harness (type-of c)) "~A escaped: ~A" target c)))))))))
     (maphash (lambda (kind entry)
                (format t "~&FAIL ~S x~D~%  ~A~%" kind (car entry) (subseq (cdr entry) 0 (min 600 (length (cdr entry))))))
              *failures*)

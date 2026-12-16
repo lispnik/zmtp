@@ -22,15 +22,19 @@
 
 (defun t2-listening-tcp-socket (&optional (backlog 5))
   "A loopback TCP socket of our own, bound to a free port and listening."
-  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-    (sb-bsd-sockets:socket-bind raw #(127 0 0 1) 0)
-    (sb-bsd-sockets:socket-listen raw backlog)
-    raw))
+  (values (tcp-listen :backlog backlog)))
 
 (defun t2-hand-over (raw)
   "Give RAW's fd away (to :use-fd): the Lisp object must no longer close it."
-  (sb-ext:cancel-finalization raw)
-  (sb-bsd-sockets:socket-file-descriptor raw))
+  (setf (zmtp::raw-socket-closed raw) t)
+  (zmtp::raw-fd raw))
+
+(defun t2-chmod (path mode)
+  (cffi:foreign-funcall "chmod" :string path :unsigned-int mode :int))
+
+(defun t2-open-read-only (path)
+  "open(2) PATH for reading (O_RDONLY is 0 everywhere); the fd, or -1."
+  (cffi:foreign-funcall "open" :string path :int 0 :int))
 
 (defun t2-fd-open-p (fd)
   (and (zmtp::local-sockaddr fd) t))
@@ -120,23 +124,23 @@
 (test tcp-maxrt-zero-leaves-the-os-default
   (if (null zmtp::+tcp-maxrt-option+)
       (skip ":tcp-maxrt is ignored on this OS")
-      (let ((a (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
-            (b (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+      (let ((a (tcp-socket))
+            (b (tcp-socket)))
         (unwind-protect
              (with-ctx ()
                (zmtp::apply-tcp-options (sock :push) a)
-               (flet ((maxrt (raw) (zmtp::getsockopt-int (sb-bsd-sockets:socket-file-descriptor raw)
+               (flet ((maxrt (raw) (zmtp::getsockopt-int (zmtp::raw-fd raw)
                                                          zmtp::+ipproto-tcp+ zmtp::+tcp-maxrt-option+)))
                  (is (eql (maxrt b) (maxrt a)))))
-          (sb-bsd-sockets:socket-close a)
-          (sb-bsd-sockets:socket-close b)))))
+          (raw-close a)
+          (raw-close b)))))
 
 ;;; :use-fd
 
 (test use-fd-tcp
   (with-ctx ()
     (let* ((raw (t2-listening-tcp-socket))
-           (port (nth-value 1 (sb-bsd-sockets:socket-name raw)))
+           (port (raw-port raw))
            (fd (t2-hand-over raw))
            (pull (sock :pull :use-fd fd))
            (mon (monitored pull))
@@ -154,7 +158,7 @@
 
 (test use-fd-tcp-family-must-match
   (let* ((raw (t2-listening-tcp-socket))
-         (fd (sb-bsd-sockets:socket-file-descriptor raw))
+         (fd (zmtp::raw-fd raw))
          (handed-over nil))
     (unwind-protect
          (with-ctx ()
@@ -168,15 +172,15 @@
              (setf handed-over t)
              (is (search "tcp://127.0.0.1:" (bind pull "tcp://*:*")))))
       (unless handed-over
-        (sb-bsd-sockets:socket-close raw)))))
+        (raw-close raw)))))
 
 (test use-fd-ipc
   (with-ctx ()
-    (let* ((path (format nil "/tmp/zmtp-t2-~D-~D.sock" (sb-posix:getpid) (incf *counter*)))
-           (raw (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (let* ((path (format nil "/tmp/zmtp-t2-~D-~D.sock" (getpid) (incf *counter*)))
+           (raw (zmtp::make-raw-socket :local)))
       (when (probe-file path) (delete-file path))
-      (sb-bsd-sockets:socket-bind raw path)
-      (sb-bsd-sockets:socket-listen raw 5)
+      (zmtp::raw-bind raw (zmtp::make-sockaddr-un path))
+      (zmtp::raw-listen raw 5)
       (unwind-protect
            (let* ((pull (sock :pull :use-fd (t2-hand-over raw)))
                   (ep (bind pull "ipc://ignored-name")))
@@ -190,10 +194,11 @@
 
 (test use-fd-not-a-socket
   (with-ctx ()
-    (let ((fd (sb-posix:open "/dev/null" sb-posix:o-rdonly)))
+    (let ((fd (t2-open-read-only "/dev/null")))
+      (is (>= fd 0))
       (unwind-protect
            (signals zmtp:invalid-argument (bind (sock :pull :use-fd fd) "tcp://127.0.0.1:*"))
-        (sb-posix:close fd)))))
+        (zmtp::sys-close fd)))))
 
 ;;; Monitor events
 
@@ -225,24 +230,24 @@
       (is (null (member :listening (t2-queued-events mon)))))))
 
 (test close-failed-when-the-ipc-file-cannot-be-removed
-  (if (zerop (sb-posix:getuid))
+  (if (zerop (getuid))
       (skip "root can always remove the file")
       (with-ctx ()
-        (let* ((dir (format nil "/tmp/zmtp-t2-dir-~D-~D/" (sb-posix:getpid) (incf *counter*)))
+        (let* ((dir (format nil "/tmp/zmtp-t2-dir-~D-~D/" (getpid) (incf *counter*)))
                (ep (format nil "ipc://~Ax.sock" dir)))
           (ensure-directories-exist dir)
           (unwind-protect
                (let* ((pull (sock :pull))
                       (mon (monitored pull)))
                  (bind pull ep)
-                 (sb-posix:chmod dir #o555)
+                 (t2-chmod dir #o555)
                  (unbind pull ep)
                  (let ((e (t2-event mon :close-failed)))
                    (is (eq :close-failed (first e)))
                    (is (string= ep (third e)))))
-            (sb-posix:chmod dir #o755)
+            (t2-chmod dir #o755)
             (ignore-errors (delete-file (format nil "~Ax.sock" dir)))
-            (ignore-errors (sb-posix:rmdir dir)))))))
+            (ignore-errors (uiop:delete-empty-directory dir)))))))
 
 (test closed-not-close-failed-normally
   (with-ctx ()

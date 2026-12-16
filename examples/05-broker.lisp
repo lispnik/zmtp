@@ -20,7 +20,7 @@
          (client-endpoint (zmtp:bind frontend "tcp://127.0.0.1:*"))
          (worker-endpoint (zmtp:bind backend "tcp://127.0.0.1:*"))
          (threads '()))
-    (flet ((spawn (name fn) (push (sb-thread:make-thread fn :name name) threads)))
+    (flet ((spawn (name fn) (push (bt2:make-thread fn :name name) threads)))
       ;; The broker itself.  PROXY returns (or signals ZMTP:TERMINATED, which we
       ;; ignore) when CONTEXT-TERM is called below.
       (spawn "broker" (lambda ()
@@ -50,5 +50,5 @@
         ;; CONTEXT-TERM wakes every blocked call with ZMTP:TERMINATED, closes the
         ;; sockets and joins the library's threads.
         (zmtp:context-term ctx)
-        (mapc #'sb-thread:join-thread threads)
+        (mapc #'bt2:join-thread threads)
         t))))

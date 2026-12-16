@@ -20,13 +20,13 @@
       (zmtp:with-socket (zap ctx :rep)
         (zmtp:bind zap "inproc://zeromq.zap.01")
         (let ((handler
-                (sb-thread:make-thread
+                (bt2:make-thread
                  (lambda ()
                    (handler-case
                        (loop
                          (destructuring-bind (version id domain address identity mechanism
                                               &optional username password)
-                             (mapcar (lambda (f) (sb-ext:octets-to-string f :external-format :utf-8))
+                             (mapcar (lambda (f) (babel:octets-to-string f :encoding :utf-8))
                                      (zmtp:recv-multipart zap))
                            (declare (ignore domain identity))
                            (let ((ok (and (string= mechanism "PLAIN")
@@ -66,5 +66,5 @@
                 (try "admin" "secret")
                 (try "admin" "guess"))))
           (zmtp:context-term ctx)
-          (sb-thread:join-thread handler)
+          (bt2:join-thread handler)
           t)))))

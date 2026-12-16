@@ -22,7 +22,7 @@
         (let ((threads
                 (loop for w below workers
                       collect (let ((w w))
-                                (sb-thread:make-thread
+                                (bt2:make-thread
                                  (lambda ()
                                    (zmtp:with-socket (in ctx :pull)
                                      (zmtp:with-socket (out ctx :push)
@@ -45,5 +45,5 @@
             (format t "~&sink: ~A~%" (zmtp:recv-string sink)))
           ;; One STOP per worker: round robin gives each worker exactly one.
           (dotimes (i workers) (zmtp:send ventilator "STOP"))
-          (mapc #'sb-thread:join-thread threads)
+          (mapc #'bt2:join-thread threads)
           t)))))

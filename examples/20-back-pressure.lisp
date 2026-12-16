@@ -35,16 +35,16 @@
   "A thread reading numbers from SUB, taking DELAY seconds over each, until it
 sees LAST or one second passes without a message.  It returns the numbers read,
 in order, and signals the semaphore (second value) when it hears a \"warm-up\"."
-  (let ((heard (sb-thread:make-semaphore)))
+  (let ((heard (bt2:make-semaphore)))
     (values
-     (sb-thread:make-thread
+     (bt2:make-thread
       (lambda ()
         (setf (zmtp:socket-option sub :rcvtimeo) 1000)
         (let ((seen '()) (warm nil))
           (handler-case
               (loop for text = (zmtp:recv-string sub)
                     do (cond ((string= text "warm-up")
-                              (unless warm (setf warm t) (sb-thread:signal-semaphore heard)))
+                              (unless warm (setf warm t) (bt2:signal-semaphore heard)))
                              (t (push (parse-integer text) seen)
                                 (when (= (first seen) last) (return))
                                 (sleep delay))))           ; the slow part
@@ -58,7 +58,7 @@ in order, and signals the semaphore (second value) when it hears a \"warm-up\"."
 know its subscription has arrived."
   (loop repeat 300
         do (zmtp:send publisher "warm-up")
-        until (sb-thread:wait-on-semaphore heard :timeout 0.01)))
+        until (bt2:wait-on-semaphore heard :timeout 0.01)))
 
 (defun bp-ranges (numbers)
   "NUMBERS (ascending) as a string of runs, e.g. \"1-20, 57, 101-104\"."
@@ -91,7 +91,7 @@ know its subscription has arrived."
             (multiple-value-bind (consumer heard) (bp-start-consumer subscriber 0.001 n)
               (bp-warm-up publisher heard)
               (let* ((ms (publish-all (lambda (text) (zmtp:send publisher text))))
-                     (seen (sb-thread:join-thread consumer :default nil)))
+                     (seen (bt2:join-thread consumer)))
                 (format t "~&   publisher sent ~D in ~D ms, never waiting~%" n ms)
                 (format t "~&   consumer got ~D of ~D; the rest were dropped at the HWM~%"
                         (length seen) n)
@@ -109,7 +109,7 @@ know its subscription has arrived."
             (let ((msg (handler-case (zmtp:recv publisher :dontwait t) (zmtp:again () nil))))
               (when msg                 ; byte 1 = subscribe, then the topic
                 (format t "~&   publisher: a subscriber subscribed to ~S~%"
-                        (sb-ext:octets-to-string (subseq msg 1) :external-format :utf-8))))
+                        (babel:octets-to-string (subseq msg 1) :encoding :utf-8))))
             (let* ((consumer (bp-start-consumer subscriber 0.001 n))
                    (refused 0)
                    (ms (publish-all
@@ -120,7 +120,7 @@ know its subscription has arrived."
                             (zmtp:again ()
                               (incf refused)
                               (zmtp:send publisher text))))))
-                   (seen (sb-thread:join-thread consumer :default nil)))
+                   (seen (bt2:join-thread consumer)))
               (format t "~&   publisher sent ~D in ~D ms; ~D sends got ZMTP:AGAIN and waited~%"
                       n ms refused)
               (format t "~&   consumer got ~D of ~D: ~A~%" (length seen) n (bp-ranges seen)))))
@@ -138,7 +138,7 @@ know its subscription has arrived."
               (loop for i from 1 to n
                     do (zmtp:send publisher (princ-to-string i))
                        (sleep 0.001))
-              (let ((seen (sb-thread:join-thread consumer :default nil)))
+              (let ((seen (bt2:join-thread consumer)))
                 (format t "~&   publisher sent ~D prices; the consumer read ~D: ~{~D~^ ~}~%"
                         n (length seen) seen)
                 (format t "~&   each was the newest when read, and the last one is always ~D~%"

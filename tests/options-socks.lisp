@@ -19,50 +19,52 @@
    (mode :initarg :mode :accessor socks-mode)
    (credentials :initarg :credentials :accessor socks-credentials)
    (stopping :initform nil :accessor socks-stopping)
-   (lock :initform (sb-thread:make-mutex :name "socks test server") :reader socks-lock)
+   (lock :initform (bt2:make-lock :name "socks test server") :reader socks-lock)
    (log :initform '() :accessor %socks-log)
    (accepted :initform 0 :accessor %socks-accepted)
    (sockets :initform '() :accessor socks-sockets)
    (threads :initform '() :accessor socks-threads)))
 
 (defun socks-log (server)
-  (sb-thread:with-mutex ((socks-lock server)) (reverse (%socks-log server))))
+  (bt2:with-lock-held ((socks-lock server)) (reverse (%socks-log server))))
 
 (defun socks-accepted (server)
-  (sb-thread:with-mutex ((socks-lock server)) (%socks-accepted server)))
+  (bt2:with-lock-held ((socks-lock server)) (%socks-accepted server)))
 
 (defun socks-record (server &rest entry)
-  (sb-thread:with-mutex ((socks-lock server)) (push entry (%socks-log server))))
+  (bt2:with-lock-held ((socks-lock server)) (push entry (%socks-log server))))
 
 (defun socks-spawn (server name fn)
-  (let ((thread (sb-thread:make-thread (lambda () (ignore-errors (funcall fn))) :name name)))
-    (sb-thread:with-mutex ((socks-lock server)) (push thread (socks-threads server)))
+  (let ((thread (bt2:make-thread (lambda () (ignore-errors (funcall fn))) :name name)))
+    (bt2:with-lock-held ((socks-lock server)) (push thread (socks-threads server)))
     thread))
 
 (defun socks-track (server raw)
-  (sb-thread:with-mutex ((socks-lock server)) (push raw (socks-sockets server)))
+  (bt2:with-lock-held ((socks-lock server)) (push raw (socks-sockets server)))
   raw)
 
 (defun start-socks-server (&key (mode :accept) credentials)
-  (let ((raw (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-    (setf (sb-bsd-sockets:sockopt-reuse-address raw) t)
-    (sb-bsd-sockets:socket-bind raw #(127 0 0 1) 0)
-    (sb-bsd-sockets:socket-listen raw 16)
-    (setf (sb-bsd-sockets:non-blocking-mode raw) t)
+  (multiple-value-bind (raw port) (tcp-listen :backlog 16 :reuse-address t)
+    (zmtp::raw-nonblocking raw t)
     (let ((server (make-instance 'socks-server :raw raw :mode mode :credentials credentials
-                                               :port (nth-value 1 (sb-bsd-sockets:socket-name raw)))))
+                                               :port port)))
       (socks-spawn server "socks accept" (lambda () (socks-accept-loop server)))
       server)))
 
 (defun stop-socks-server (server)
   (setf (socks-stopping server) t)
-  (dolist (raw (sb-thread:with-mutex ((socks-lock server)) (socks-sockets server)))
-    (ignore-errors (sb-bsd-sockets:socket-close raw)))
-  (dolist (thread (sb-thread:with-mutex ((socks-lock server)) (socks-threads server)))
-    (sb-thread:join-thread thread :default nil :timeout 2)
-    (when (sb-thread:thread-alive-p thread)
-      (ignore-errors (sb-thread:terminate-thread thread))))
-  (ignore-errors (sb-bsd-sockets:socket-close (socks-raw server))))
+  ;; Shut the connections down first: that wakes threads blocked reading them
+  ;; (closing a descriptor alone does not, on every OS).  Close them once those
+  ;; threads are gone, so no descriptor is reused while still in use.
+  (let ((sockets (bt2:with-lock-held ((socks-lock server)) (socks-sockets server))))
+    (dolist (raw sockets)
+      (ignore-errors (zmtp::raw-shutdown raw)))
+    (dolist (thread (bt2:with-lock-held ((socks-lock server)) (socks-threads server)))
+      (unless (zmtp::join-thread-within thread 2)
+        (ignore-errors (bt2:destroy-thread thread))))
+    (dolist (raw sockets)
+      (ignore-errors (raw-close raw))))
+  (ignore-errors (raw-close (socks-raw server))))
 
 (defmacro with-socks-server ((var &rest args) &body body)
   `(let ((,var (start-socks-server ,@args)))
@@ -72,35 +74,41 @@
   (format nil "127.0.0.1:~D" (socks-port server)))
 
 (defun socks-accept-loop (server)
-  (let ((fd (sb-bsd-sockets:socket-file-descriptor (socks-raw server))))
+  (let ((fd (zmtp::raw-fd (socks-raw server))))
     (loop until (socks-stopping server)
-          do (when (sb-sys:wait-until-fd-usable fd :input 0.1)
-               (let ((client (ignore-errors (sb-bsd-sockets:socket-accept (socks-raw server)))))
+          do (when (zmtp::wait-fd fd :input 0.1)
+               (let ((client (ignore-errors (zmtp::raw-accept (socks-raw server)))))
                  (when client
-                   (setf (sb-bsd-sockets:non-blocking-mode client) nil)
                    (socks-track server client)
-                   (sb-thread:with-mutex ((socks-lock server)) (incf (%socks-accepted server)))
+                   (bt2:with-lock-held ((socks-lock server)) (incf (%socks-accepted server)))
                    (socks-spawn server "socks client" (lambda () (socks-serve server client)))))))))
 
 (defun socks-read (raw n)
   "Exactly N octets from RAW; signals on end of file."
   (let ((v (make-array n :element-type '(unsigned-byte 8)))
-        (buf (make-array n :element-type '(unsigned-byte 8)))
         (got 0))
     (loop while (< got n)
-          do (let ((k (nth-value 1 (sb-bsd-sockets:socket-receive raw buf (- n got)))))
+          do (let ((k (zmtp::sys-read (zmtp::raw-fd raw) v :start got :end n)))
                (when (or (null k) (zerop k)) (error "socks test server: eof"))
-               (replace v buf :start1 got :end2 k)
                (incf got k)))
     v))
 
+(defun socks-write-vector (raw v &optional (end (length v)))
+  "Write the first END octets of V to RAW, all of them."
+  (let ((v (coerce v '(simple-array (unsigned-byte 8) (*))))
+        (sent 0))
+    (loop while (< sent end)
+          do (let ((k (zmtp::sys-write (zmtp::raw-fd raw) v :start sent :end end)))
+               (when (null k) (error "socks test server: cannot write"))
+               (incf sent k)))
+    sent))
+
 (defun socks-write (raw &rest octets)
-  (let ((v (apply #'octs octets)))
-    (sb-bsd-sockets:socket-send raw v (length v))))
+  (socks-write-vector raw (apply #'octs octets)))
 
-(defun socks-write-vector (raw v)
-  (sb-bsd-sockets:socket-send raw v (length v)))
-
+(defun socks-shutdown-output (raw)
+  "shutdown(2) RAW for writing only (SHUT_WR is 1 everywhere): the peer sees end of file."
+  (cffi:foreign-funcall "shutdown" :int (zmtp::raw-fd raw) :int 1 :int))
 (defun socks-serve (server client)
   (unwind-protect
        (let* ((greeting (socks-read client 2))
@@ -139,7 +147,7 @@
                 (atyp (aref head 3))
                 (host (ecase atyp
                         (1 (format nil "~{~D~^.~}" (coerce (socks-read client 4) 'list)))
-                        (4 (sb-bsd-sockets::unparse-inet6-address (socks-read client 16)))
+                        (4 (zmtp::unparse-ipv6 (socks-read client 16)))
                         (3 (zmtp::octets-to-string (socks-read client (aref (socks-read client 1) 0))))))
                 (port-octets (socks-read client 2))
                 (port (+ (* 256 (aref port-octets 0)) (aref port-octets 1))))
@@ -157,29 +165,21 @@
              (let ((back (socks-spawn server "socks relay"
                                       (lambda () (socks-relay target client)))))
                (socks-relay client target)
-               (sb-thread:join-thread back :default nil :timeout 2)))))
-    (ignore-errors (sb-bsd-sockets:socket-close client))))
+               (zmtp::join-thread-within back 2)))))
+    (ignore-errors (zmtp::raw-shutdown client))))
 
 (defun socks-connect-target (host port)
   (dolist (candidate (ignore-errors (zmtp::resolve-addresses host)))
-    (let* ((address (car candidate))
-           (raw (make-instance (if (= (length address) 16)
-                                   'sb-bsd-sockets:inet6-socket
-                                   'sb-bsd-sockets:inet-socket)
-                               :type :stream :protocol :tcp)))
-      (if (ignore-errors (sb-bsd-sockets:socket-connect raw address port) t)
-          (return raw)
-          (ignore-errors (sb-bsd-sockets:socket-close raw))))))
+    (let ((raw (ignore-errors (tcp-connect (car candidate) port))))
+      (when raw (return raw)))))
 
 (defun socks-relay (from to)
   (let ((buf (make-array 4096 :element-type '(unsigned-byte 8))))
     (unwind-protect
-         (loop (let ((n (nth-value 1 (sb-bsd-sockets:socket-receive from buf 4096))))
+         (loop (let ((n (zmtp::sys-read (zmtp::raw-fd from) buf)))
                  (when (or (null n) (zerop n)) (return))
-                 (let ((sent 0))
-                   (loop while (< sent n)
-                         do (incf sent (sb-bsd-sockets:socket-send to (subseq buf sent n) (- n sent)))))))
-      (ignore-errors (sb-bsd-sockets:socket-shutdown to :direction :output)))))
+                 (socks-write-vector to buf n)))
+      (ignore-errors (socks-shutdown-output to)))))
 
 ;;; Helpers
 

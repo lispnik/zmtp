@@ -26,8 +26,8 @@
                    (loop for msg = (handler-case (zmtp:recv publisher :dontwait t)
                                      (zmtp:again () nil))
                          while msg
-                         do (let ((topic (sb-ext:octets-to-string (subseq msg 1)
-                                                                  :external-format :utf-8)))
+                         do (let ((topic (babel:octets-to-string (subseq msg 1)
+                                                                 :encoding :utf-8)))
                               (when (= (aref msg 0) 1)       ; 1 = subscribe
                                 (format t "~&publisher: new subscriber for ~S~%" topic)
                                 ;; Apply it, then send the cached value to that
@@ -38,7 +38,7 @@
                                     (zmtp:send-multipart publisher (list topic value))))))))
                  (receive (name sub)
                    (destructuring-bind (topic value)
-                       (mapcar (lambda (f) (sb-ext:octets-to-string f :external-format :utf-8))
+                       (mapcar (lambda (f) (babel:octets-to-string f :encoding :utf-8))
                                (zmtp:recv-multipart sub))
                      (format t "~&~A got ~A = ~A~%" name topic value))))
           (publish "EURUSD" "1.0841")             ; nobody listening yet

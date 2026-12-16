@@ -254,3 +254,63 @@
       (is (not (delivers :zap-domain "d" :zap-enforce-domain t)))
       ;; As in libzmq, PLAIN and CURVE always need a handler under enforcement.
       (is (not (delivers :zap-enforce-domain t)) "no domain: PLAIN still enforced"))))
+
+;;; Old libzmq option names: :identity, :ipv4only, :router-raw, :affinity
+
+(test old-option-identity-is-routing-id
+  (with-ctx ()
+    (let* ((router (sock :router)) (ep (bind-fresh router :tcp))
+           (dealer (sock :dealer :identity "old-name")))
+      (is (equalp (str "old-name") (socket-option dealer :routing-id)))
+      (is (equalp (str "old-name") (socket-option dealer :identity)))
+      (connect dealer ep)
+      (send dealer "hi")
+      (is (equalp (list (str "old-name") (str "hi")) (recv-multipart router))))))
+
+(test old-option-ipv4only-is-not-ipv6
+  (with-ctx ()
+    (let ((s (sock :dealer)))
+      (is (eq t (socket-option s :ipv4only)) "default: IPv4 only")
+      (setf (socket-option s :ipv4only) nil)
+      (is (eq t (socket-option s :ipv6)))
+      (is (null (socket-option s :ipv4only)))
+      (setf (socket-option s :ipv6) nil)
+      (is (eq t (socket-option s :ipv4only))))))
+
+(test old-option-affinity-is-stored
+  (with-ctx ()
+    (let ((s (sock :dealer)))
+      (is (= 0 (socket-option s :affinity)))
+      (setf (socket-option s :affinity) 3)
+      (is (= 3 (socket-option s :affinity)))
+      (signals zmtp:invalid-argument (setf (socket-option s :affinity) -1))
+      (signals zmtp:invalid-argument (setf (socket-option s :affinity) "x")))))
+
+(test old-option-router-raw-makes-a-stream-socket
+  (with-ctx ()
+    (let* ((server (sock :router :router-raw t)) (ep (bind-fresh server :tcp)))
+      (is (eq :stream (socket-option server :type)))
+      (signals zmtp:invalid-argument (socket-option server :router-raw))
+      (let ((client (raw-tcp-client ep)))
+        (unwind-protect
+             (progn
+               (write-sequence (str "ping") client)
+               (finish-output client)
+               ;; No connect notification first, unlike a STREAM socket.
+               (destructuring-bind (id data) (recv-multipart server)
+                 (is (equalp (str "ping") data))
+                 (send-multipart server (list id "pong"))
+                 (send-multipart server (list id ""))
+                 (is (equalp (str "pong") (read-all-octets client)))))
+          (close-raw-stream client))))))
+
+(test old-option-router-raw-refusals
+  (with-ctx ()
+    (signals zmtp:invalid-argument (sock :dealer :router-raw t))
+    (let ((router (sock :router)))
+      (bind-fresh router :tcp)
+      (signals zmtp:invalid-argument (setf (socket-option router :router-raw) t))
+      (is (eq :router (socket-option router :type))))
+    (let ((router (sock :router)))
+      (setf (socket-option router :router-raw) nil)
+      (is (eq :router (socket-option router :type)) "NIL leaves it a ROUTER"))))

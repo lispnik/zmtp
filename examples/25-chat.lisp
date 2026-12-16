@@ -58,7 +58,7 @@ context is terminated."
               (let ((nick (zmtp:message-property router "X-Nick")))
                 (cond ((plusp (length text))
                        (zmtp:send pub (format nil "~A: ~A" nick
-                                              (sb-ext:octets-to-string text :external-format :utf-8))))
+                                              (babel:octets-to-string text :encoding :utf-8))))
                       ;; (id "") is a notification: a new id has just connected,
                       ;; a known one has gone (after everything it sent).
                       ((gethash id present)
@@ -132,7 +132,7 @@ between joining and leaving."
          (pub (zmtp:make-socket ctx :pub))
          (router-endpoint (zmtp:bind router "tcp://127.0.0.1:*"))
          (pub-endpoint (zmtp:bind pub "tcp://127.0.0.1:*"))
-         (server (sb-thread:make-thread (lambda () (chat-serve router pub)) :name "chat server"))
+         (server (bt2:make-thread (lambda () (chat-serve router pub)) :name "chat server"))
          (script '(("alice" . :join)
                    ("bob" . :join)
                    ("alice" . "hi bob!")
@@ -146,17 +146,17 @@ between joining and leaving."
          (nicks '("alice" "bob" "carol"))
          (clients (loop for nick in nicks
                         collect (let ((nick nick))
-                                  (sb-thread:make-thread
+                                  (bt2:make-thread
                                    (lambda ()
                                      (handler-case
                                          (chat-client ctx nick router-endpoint pub-endpoint script)
                                        (error (e) (list (format nil "FAILED: ~A" e)))))
                                    :name nick))))
-         (screens (mapcar #'sb-thread:join-thread clients)))
+         (screens (mapcar #'bt2:join-thread clients)))
     (loop for nick in nicks
           for screen in screens
           do (format t "~&~%~A's screen:~%~{  ~A~%~}" nick screen))
     ;; CONTEXT-TERM wakes the server with ZMTP:TERMINATED and closes its sockets.
     (zmtp:context-term ctx)
-    (sb-thread:join-thread server)
+    (bt2:join-thread server)
     (notany (lambda (screen) (search "FAILED" (first screen))) screens)))

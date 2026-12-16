@@ -29,8 +29,8 @@
         ;; The server sees (routing-id body) and answers whichever client asked.
         (dotimes (i 4)
           (destructuring-bind (id body) (zmtp:recv-multipart server)
-            (let ((who (sb-ext:octets-to-string id :external-format :utf-8))
-                  (what (sb-ext:octets-to-string body :external-format :utf-8)))
+            (let ((who (babel:octets-to-string id :encoding :utf-8))
+                  (what (babel:octets-to-string body :encoding :utf-8)))
               (format t "~&server: ~S from client ~S~%" what who)
               ;; Replying: the routing id first, then the reply.
               (zmtp:send-multipart server (list id (format nil "done: ~A" what))))))

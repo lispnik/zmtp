@@ -9,7 +9,7 @@
   "Context options (libzmq's zmq_ctx_set) and their defaults, as in libzmq.")
 
 (defclass context ()
-  ((mutex :initform (sb-thread:make-mutex :name "zmtp context") :reader context-mutex)
+  ((mutex :initform (make-mutex "zmtp context") :reader context-mutex)
    (sockets :initform '() :accessor context-sockets)
    (inproc-binds :initform (make-hash-table :test #'equal) :reader context-inproc-binds)
    (inproc-pending :initform (make-hash-table :test #'equal) :reader context-inproc-pending)
@@ -62,7 +62,7 @@
       (:thread-name-prefix (unless (or (null value) (stringp value)) (bad)))
       ((:ipv6 :blocky))
       (t (zerror 'invalid-argument "Unknown context option ~S" key)))
-    (sb-thread:with-mutex ((context-mutex ctx))
+    (with-mutex ((context-mutex ctx))
       (setf (getf (context-options ctx) key) value))))
 
 (defun context-spawn (ctx name fn)
@@ -70,9 +70,9 @@
   (let* ((prefix (getf (context-options ctx) :thread-name-prefix))
          (name (if prefix (format nil "~A/~A" prefix name) name))
          (thread (spawn name (lambda () (with-ignored-errors (name) (funcall fn))))))
-    (sb-thread:with-mutex ((context-mutex ctx))
+    (with-mutex ((context-mutex ctx))
       (setf (context-threads ctx)
-            (cons thread (delete-if-not #'sb-thread:thread-alive-p (context-threads ctx)))))
+            (cons thread (delete-if-not #'thread-alive-p (context-threads ctx)))))
     thread))
 
 ;;; Socket
@@ -103,14 +103,18 @@
     :ipc-filter-uid nil :ipc-filter-gid nil :ipc-filter-pid nil :reconnect-stop nil
     ;; listen(2) backlog, TCP retransmission limit in ms (0: OS default), and an
     ;; already-listening fd for BIND to adopt (-1: none).
-    :backlog 100 :tcp-maxrt 0 :use-fd -1))
+    :backlog 100 :tcp-maxrt 0 :use-fd -1
+    ;; Old libzmq name, kept for code written against it: ZMQ_AFFINITY picks which
+    ;; of libzmq's I/O threads serve the socket.  There are none here (each
+    ;; connection has its own threads), so it is stored and otherwise ignored.
+    :affinity 0))
 
 (defclass socket ()
   ((context :initarg :context :reader socket-context)
    (type :initarg :type :reader socket-type)
    (sig :initform (make-signaler "socket") :reader socket-sig)
    (pipes :initform '() :accessor socket-pipes)
-   (options :initform (make-hash-table :test #'eq :synchronized t) :reader socket-options)
+   (options :initform (make-synchronized-hash-table :test #'eq) :reader socket-options)
    (closed :initform nil :accessor socket-closed-p)
    (terminated :initform nil :accessor socket-terminated)
    (send-buffer :initform '() :accessor socket-send-buffer)
@@ -154,7 +158,7 @@ OPTIONS is a plist of socket options, e.g. :sndhwm 100 :subscribe \"\"."
       (setf (gethash :linger (socket-options s)) 0))
     ;; Take a slot under :max-sockets before setting options (some, like :fd,
     ;; allocate resources), and give it back if an option is refused.
-    (sb-thread:with-mutex ((context-mutex context))
+    (with-mutex ((context-mutex context))
       (let ((max (getf (context-options context) :max-sockets)))
         (when (>= (count-if-not #'socket-closed-p (context-sockets context)) max)
           (zerror 'too-many-sockets "The context already has ~D sockets (:max-sockets)" max)))
@@ -205,8 +209,33 @@ PIPE is the connection's own pipe (connect side) or NIL.  XATTACH still decides.
 
 ;;; Options
 
+;;; Old libzmq option names, kept so code written against older libzmq versions and
+;;; guides works unchanged:
+;;;   :identity    ZMQ_IDENTITY, the old name of :routing-id
+;;;   :ipv4only    ZMQ_IPV4ONLY, the inverse of :ipv6
+;;;   :router-raw  ZMQ_ROUTER_RAW, which made a ROUTER behave as STREAM before STREAM
+;;;                existed (write-only)
+;;;   :affinity    ZMQ_AFFINITY, accepted and ignored (in +DEFAULT-OPTIONS+)
+
+(defun set-router-raw (s value)
+  "ZMQ_ROUTER_RAW: turn the ROUTER S into a STREAM socket.  As in libzmq, the raw
+router reports no connects or disconnects (:stream-notify NIL)."
+  (unless (member (socket-type s) '(:router :stream))
+    (zerror 'invalid-argument ":router-raw applies to ROUTER sockets only"))
+  (when (and value (eq (socket-type s) :router))
+    (with-socket-lock (s)
+      (check-socket s)
+      (when (or (socket-endpoints s) (socket-pipes s))
+        (zerror 'invalid-argument ":router-raw must be set before bind or connect"))
+      (change-class s 'stream-socket)
+      (setf (slot-value s 'type) :stream
+            (gethash :stream-notify (socket-options s)) nil))))
+
 (defun socket-option (s key)
   (case key
+    (:identity (socket-option s :routing-id))
+    (:ipv4only (not (socket-option s :ipv6)))
+    (:router-raw (zerror 'invalid-argument ":router-raw is write-only"))
     (:type (socket-type s))
     (:last-endpoint (socket-last-endpoint s))
     (:rcvmore (socket-rcvmore s))
@@ -255,11 +284,16 @@ Returns a fresh copy, or signals INVALID-ARGUMENT."
   (case key
     (:subscribe (subscribe s value))
     (:unsubscribe (unsubscribe s value))
+    (:identity (setf (socket-option s :routing-id) value))
+    (:ipv4only (setf (socket-option s :ipv6) (not value)))
+    (:router-raw (set-router-raw s value))
     (t
      (when (eq (getf +default-options+ key :missing) :missing)
        (zerror 'invalid-argument "Unknown socket option ~S" key))
      (when (member key '(:curve-publickey :curve-secretkey :curve-serverkey))
        (when value (key-octets value key)))
+     (when (and (eq key :affinity) (not (typep value '(unsigned-byte 64))))
+       (zerror 'invalid-argument ":affinity must be a 64-bit bitmask, not ~S" value))
      (when (eq key :connect-routing-id)
        ;; "" clears it, like NIL.
        (setf value (and value (plusp (length (to-octets value))) (to-octets value)))
@@ -433,7 +467,7 @@ NIL for messages that came from no connection (e.g. an XPUB's own events)."
   "One property (case-insensitive NAME) of the message last received on S, as a
 string, or NIL; like zmq_msg_gets.  See MESSAGE-METADATA."
   (let ((v (metadata-get (message-metadata s) name)))
-    (and v (sb-ext:octets-to-string (to-octets v) :external-format '(:utf-8 :replacement #\?)))))
+    (and v (octets-to-string (to-octets v) :replace-invalid t))))
 
 (defun recv (s &key dontwait)
   "Receive one frame.  Returns (values octets more-p)."
@@ -500,7 +534,7 @@ already the peer's and stay readable.  CONTEXT-TERM waits for lingering sockets
     (dolist (ep (with-socket-lock (s) (copy-list (socket-endpoints s))))
       (with-ignored-errors ("endpoint-stop-accepting") (endpoint-stop-accepting ep)))
     (let ((ctx (socket-context s)))
-      (sb-thread:with-mutex ((context-mutex ctx))
+      (with-mutex ((context-mutex ctx))
         (maphash (lambda (k v) (when (eq v s) (remhash k (context-inproc-binds ctx))))
                  (context-inproc-binds ctx))))
     (if flushed
@@ -533,7 +567,7 @@ already the peer's and stay readable.  CONTEXT-TERM waits for lingering sockets
                      (socket-wakeup s) nil)))))
     (when w (wakeup-close w)))
   (let ((ctx (socket-context s)))
-    (sb-thread:with-mutex ((context-mutex ctx))
+    (with-mutex ((context-mutex ctx))
       (setf (context-sockets ctx) (delete s (context-sockets ctx)))
       (maphash (lambda (k v) (when (eq v s) (remhash k (context-inproc-binds ctx))))
                (context-inproc-binds ctx)))))
@@ -551,7 +585,7 @@ call on them except CLOSE, signals TERMINATED, and no new socket can be made, bu
 the sockets stay open.  Threads can then notice, close their own sockets and exit
 before CONTEXT-TERM, which also does this, cleans up.  Idempotent."
   (let (sockets)
-    (sb-thread:with-mutex ((context-mutex ctx))
+    (with-mutex ((context-mutex ctx))
       (setf (context-terminated ctx) t
             sockets (copy-list (context-sockets ctx))))
     (dolist (s sockets)
@@ -568,11 +602,11 @@ queued messages (see CLOSE and :linger), are joined for up to TIMEOUT ms."
     (dolist (s sockets)
       (with-ignored-errors ("close on term") (close s)))
     (let ((deadline (+ (now-ms) timeout)))
-      (dolist (thread (sb-thread:with-mutex ((context-mutex ctx)) (context-threads ctx)))
-        (unless (eq thread sb-thread:*current-thread*)
+      (dolist (thread (with-mutex ((context-mutex ctx)) (context-threads ctx)))
+        (unless (eq thread (current-thread))
           (let ((remaining (- deadline (now-ms))))
             (when (plusp remaining)
-              (sb-thread:join-thread thread :default nil :timeout (/ remaining 1000.0)))))))
+              (join-thread-within thread (/ remaining 1000.0)))))))
     t))
 
 (defmacro with-context ((var &rest args) &body body)

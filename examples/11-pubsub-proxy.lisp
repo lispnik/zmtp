@@ -26,7 +26,7 @@
       (zmtp:bind backend "inproc://subscribers")
       (zmtp:bind capture "inproc://capture")
       (zmtp:bind control "inproc://control")
-      (let ((proxy-thread (sb-thread:make-thread
+      (let ((proxy-thread (bt2:make-thread
                            (lambda () (zmtp:proxy frontend backend :capture capture
                                                                    :control control))
                            :name "proxy")))
@@ -65,5 +65,5 @@
                           (nth 0 counts) (nth 1 counts) (nth 6 counts) (nth 7 counts)))
                 ;; TERMINATE makes PROXY return :TERMINATED.
                 (zmtp:send steer "TERMINATE")
-                (format t "~&proxy returned ~S~%" (sb-thread:join-thread proxy-thread))
+                (format t "~&proxy returned ~S~%" (bt2:join-thread proxy-thread))
                 t))))))))

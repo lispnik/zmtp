@@ -26,13 +26,23 @@
 
 (in-package #:zmtp-examples)
 
+(defun join-within (thread seconds default)
+  "THREAD's result if it finishes within SECONDS, else DEFAULT.  (BT2:JOIN-THREAD
+has no timeout, so wait for the thread to end first, then join it.)"
+  (loop repeat (round seconds 0.01)
+        while (bt2:thread-alive-p thread)
+        do (sleep 0.01))
+  (if (bt2:thread-alive-p thread)
+      default
+      (bt2:join-thread thread)))
+
 (defun graceful-shutdown ()
   (let* ((ctx (zmtp:make-context :blocky nil))
          ;; Each worker signals this once it has done its setup and is about to
          ;; block, so main knows when everyone is busy.  (If main called
          ;; CONTEXT-SHUTDOWN earlier, the workers' next calls would signal
          ;; TERMINATED anyway: there is no race to lose.)
-         (settled (sb-thread:make-semaphore))
+         (settled (bt2:make-semaphore))
          ;; Main's own sockets, feeding the workers.
          (jobs (zmtp:make-socket ctx :push))
          (urgent (zmtp:make-socket ctx :push))
@@ -46,7 +56,7 @@
     (zmtp:bind control "inproc://gs-control")
     (zmtp:bind server "inproc://gs-server")
     (flet ((spawn (name fn)
-             (push (sb-thread:make-thread
+             (push (bt2:make-thread
                     (lambda ()
                       (handler-case (funcall fn)
                         (zmtp:terminated ()
@@ -62,7 +72,7 @@
                  (zmtp:connect in "inproc://gs-jobs")
                  (dotimes (i 3)
                    (format t "~&receiver: did ~A~%" (zmtp:recv-string in)))
-                 (sb-thread:signal-semaphore settled)
+                 (bt2:signal-semaphore settled)
                  (zmtp:recv-string in)          ; waits for a 4th job that never comes
                  :finished)))
       ;; 2. Blocked in POLL over two sockets.
@@ -78,7 +88,7 @@
                          (format t "~&poller: got ~A~%" (zmtp:recv-string (car ready))))
                        (unless settled-p
                          (setf settled-p t)
-                         (sb-thread:signal-semaphore settled))))))))
+                         (bt2:signal-semaphore settled))))))))
       ;; 3. In the middle of a request: the REQ is waiting for a reply.  On
       ;;    shutdown it abandons the request; there is nobody to retry it for.
       (spawn "requester"
@@ -86,7 +96,7 @@
                (zmtp:with-socket (req ctx :req)
                  (zmtp:connect req "inproc://gs-server")
                  (zmtp:send req "what is the answer?")
-                 (sb-thread:signal-semaphore settled)
+                 (bt2:signal-semaphore settled)
                  (handler-case (zmtp:recv-string req)
                    (zmtp:terminated ()
                      (format t "~&requester: abandoning my unanswered request~%")
@@ -104,7 +114,7 @@
                        (loop repeat 1000       ; a safety bound: ~10 s of work
                              do (sleep 0.01)   ; one chunk of "work"
                                 (incf chunks)
-                                (when (= chunks 5) (sb-thread:signal-semaphore settled))
+                                (when (= chunks 5) (bt2:signal-semaphore settled))
                                 (zmtp:poll `((,in :pollin)) :timeout 0)
                              finally (return :finished))
                      (zmtp:terminated ()
@@ -115,16 +125,15 @@
       (zmtp:send normal "a routine message")
       ;; Wait until all four are under way.
       (dotimes (i 4)
-        (sb-thread:wait-on-semaphore settled :timeout 10))
+        (bt2:wait-on-semaphore settled :timeout 10))
       (format t "~&main: shutting down~%")
       (zmtp:context-shutdown ctx)
       ;; Every thread now finishes on its own.  Main does the same with its
       ;; sockets: CLOSE is the one call still allowed after the shutdown.
       (dolist (s (list jobs urgent normal control server)) (zmtp:close s))
       (let ((results (loop for thread in (reverse threads)
-                           collect (cons (sb-thread:thread-name thread)
-                                         (sb-thread:join-thread thread :default :hung
-                                                                       :timeout 10)))))
+                           collect (cons (bt2:thread-name thread)
+                                         (join-within thread 10 :hung)))))
         (loop for (name . result) in results
               do (format t "~&main: ~A ended: ~(~A~)~%" name result))
         ;; All sockets are closed and all threads joined; this just tidies up.

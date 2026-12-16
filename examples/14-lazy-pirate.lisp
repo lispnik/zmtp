@@ -24,12 +24,12 @@
     (zmtp:with-socket (server ctx :router)
       (let* ((endpoint (zmtp:bind server "tcp://127.0.0.1:*"))
              (thread
-               (sb-thread:make-thread
+               (bt2:make-thread
                 (lambda ()
                   (loop for n from 1
                         do (destructuring-bind (peer request-id empty body)
                                (zmtp:recv-multipart server)
-                             (let ((text (sb-ext:octets-to-string body :external-format :utf-8)))
+                             (let ((text (babel:octets-to-string body :encoding :utf-8)))
                                (cond ((< n 3)
                                       (format t "~&server: ignoring attempt ~D at ~S~%" n text))
                                      (t
@@ -54,4 +54,4 @@
                            (format t "~&client: no reply within ~D ms~%" timeout-ms)))
                     finally (format t "~&client: server seems to be down, giving up~%")
                             (return nil))
-            (sb-thread:join-thread thread)))))))
+            (bt2:join-thread thread)))))))

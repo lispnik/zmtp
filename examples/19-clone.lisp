@@ -33,9 +33,9 @@
 (defun clone-recv-update (updates)
   "The next update as (key sequence value)."
   (destructuring-bind (key seq value) (zmtp:recv-multipart updates)
-    (list (sb-ext:octets-to-string key :external-format :utf-8)
-          (parse-integer (sb-ext:octets-to-string seq :external-format :latin-1))
-          (sb-ext:octets-to-string value :external-format :utf-8))))
+    (list (babel:octets-to-string key :encoding :utf-8)
+          (parse-integer (babel:octets-to-string seq :encoding :latin-1))
+          (babel:octets-to-string value :encoding :utf-8))))
 
 (defun clone-get-snapshot (ctx snapshot-endpoint map)
   "Ask the server for its map, load it into MAP, and return the sequence number
@@ -45,7 +45,7 @@ the snapshot is at."
     (zmtp:send snapshot "SNAPSHOT?")
     (loop
       (destructuring-bind (key value)
-          (mapcar (lambda (f) (sb-ext:octets-to-string f :external-format :utf-8))
+          (mapcar (lambda (f) (babel:octets-to-string f :encoding :utf-8))
                   (zmtp:recv-multipart snapshot))
         (if (string= key "SNAPSHOT-DONE")
             (return (parse-integer value))
@@ -66,7 +66,7 @@ has the snapshot."
            (skipped 0) (applied 0) (expected (1+ n)) (gap-free t))
       (format t "~&~A: subscribed (first update #~D), snapshot of ~D keys at #~D~%"
               name (second first) (hash-table-count map) n)
-      (sb-thread:signal-semaphore joined)
+      (bt2:signal-semaphore joined)
       ;; 3. Apply the updates newer than the snapshot.  (FIRST came before we
       ;; asked for the snapshot, so it is in there.)
       (loop for (key seq value) = (clone-recv-update updates)
@@ -99,11 +99,11 @@ has the snapshot."
            (seq 0)
            (stop nil)
            (server
-             (sb-thread:make-thread
+             (bt2:make-thread
               (lambda ()
                 ;; The server alone touches MAP and SEQ, and it serves snapshots
                 ;; between updates, so a snapshot is exactly the state at SEQ.
-                (let ((random (sb-ext:seed-random-state 19)))
+                (let ((random (make-random-state t)))
                   (handler-case
                       (loop until stop
                             do (if (zmtp:poll `((,snapshots :pollin)) :timeout 1)
@@ -125,21 +125,21 @@ has the snapshot."
                                      publisher (list "END" (princ-to-string seq) "")))
                     ((or zmtp:terminated zmtp:socket-closed) () nil))))
               :name "clone server"))
-           (joined (sb-thread:make-semaphore))
+           (joined (bt2:make-semaphore))
            (clients '()))
       (flet ((start-client (name)
-               (push (sb-thread:make-thread
+               (push (bt2:make-thread
                       (lambda ()
                         (handler-case
                             (clone-client ctx name pub-endpoint snapshot-endpoint joined)
                           ((or zmtp:again zmtp:terminated zmtp:socket-closed) (e)
                             (format t "~&~A failed: ~A~%" name e)
-                            (sb-thread:signal-semaphore joined)
+                            (bt2:signal-semaphore joined)
                             nil)))
                       :name name)
                      clients)
                ;; Wait until it is up to date before letting time pass.
-               (sb-thread:wait-on-semaphore joined :timeout 5))
+               (bt2:wait-on-semaphore joined :timeout 5))
              (let-updates-flow (count)
                ;; Let the server publish COUNT more updates.
                (loop with target = (+ seq count)
@@ -155,12 +155,12 @@ has the snapshot."
                  (zmtp:again () (format t "~&wrong-order client: timed out~%")))
                (let-updates-flow 50))
           (setf stop t)
-          (sb-thread:join-thread server :default nil)))
+          (bt2:join-thread server)))
       (format t "~&server: ~D updates, final map ~S~%" seq (clone-sorted map))
       (let ((ok t))
         (loop for thread in (reverse clients)
               for name in '("client A" "client B")
-              for result = (sb-thread:join-thread thread :default nil)
+              for result = (bt2:join-thread thread)
               do (if (null result)
                      (setf ok nil)
                      (destructuring-bind (client-map n skipped applied gap-free) result

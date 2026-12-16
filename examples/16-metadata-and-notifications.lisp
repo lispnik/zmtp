@@ -22,8 +22,8 @@
       (let ((endpoint (zmtp:bind server "tcp://127.0.0.1:*")))
         (flet ((next ()
                  (destructuring-bind (id body) (zmtp:recv-multipart server)
-                   (values (sb-ext:octets-to-string id :external-format :utf-8)
-                           (sb-ext:octets-to-string body :external-format :utf-8)))))
+                   (values (babel:octets-to-string id :encoding :utf-8)
+                           (babel:octets-to-string body :encoding :utf-8)))))
           (let ((worker (zmtp:make-socket ctx :dealer
                                           :routing-id "worker-7"
                                           :metadata '(("X-Service" . "image-resizer")

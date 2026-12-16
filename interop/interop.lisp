@@ -76,7 +76,7 @@
 (defun sock (type &rest options)
   (apply #'zmtp:make-socket *ctx* type (append options (list :linger 2000 :rcvtimeo 8000 :sndtimeo 8000))))
 
-(defun ostr (string) (sb-ext:string-to-octets string :external-format :utf-8))
+(defun ostr (string) (babel:string-to-octets string :encoding :utf-8))
 
 (defun repeat-octet (byte n)
   (make-array n :element-type '(unsigned-byte 8) :initial-element byte))
@@ -95,10 +95,12 @@
 ;;; NULL mechanism, request/reply
 
 (defun ipv6-loopback-p ()
+  "True if a socket can bind to the IPv6 loopback address ::1."
   (ignore-errors
-   (let ((raw (make-instance 'sb-bsd-sockets:inet6-socket :type :stream :protocol :tcp)))
-     (unwind-protect (progn (sb-bsd-sockets:socket-bind raw (sb-bsd-sockets:make-inet6-address "::1") 0) t)
-       (sb-bsd-sockets:socket-close raw)))))
+   (zmtp:with-context (ctx)
+     (zmtp:with-socket (s ctx :rep :linger 0)
+       (zmtp:bind s "tcp://[::1]:*")
+       t))))
 
 (test libzmq-req-to-lisp-rep-over-ipv6
   (if (not (ipv6-loopback-p))

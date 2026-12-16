@@ -96,7 +96,7 @@ Each carry out of the low word is computed with bit operations, not a comparison
                collect (let ((plo (gensym "PLO")) (phi (gensym "PHI"))
                              (sum (gensym "SUM")) (carry (gensym "CARRY")))
                          `(let* ((,plo (u64 (* ,x ,y)))
-                                 (,phi (sb-kernel:%multiply-high ,x ,y))
+                                 (,phi #+sbcl (sb-kernel:%multiply-high ,x ,y) #-sbcl (u64 (ash (* ,x ,y) -64)))
                                  (,sum (u64 (+ ,lo ,plo)))
                                  (,carry (ash (logior (logand ,lo ,plo)
                                                       (logandc2 (logior ,lo ,plo) ,sum))
@@ -272,9 +272,9 @@ do not matter; on exit they are all zero, so no secret is left behind in them."
       (fe-zero e) (fe-zero f) (fe-zero a24) (fe-zero scratch)))
   out)
 
-(defun x25519-scalarmult (scalar u)
-  "RFC 7748 X25519: multiply the u-coordinate U (32 octets) by SCALAR (32 octets).
-Returns a fresh 32-octet vector."
+(defun x25519-scalarmult-51 (scalar u)
+  "X25519-SCALARMULT computed in 51-bit limbs: constant-time and fast on SBCL only
+(see x25519-16.lisp)."
   (let ((scalar (to-octets scalar))
         (u (to-octets u)))
     (unless (and (= (length scalar) 32) (= (length u) 32))

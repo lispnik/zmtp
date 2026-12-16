@@ -7,38 +7,50 @@ on:
 
 jobs:
   test:
+    name: ${{ matrix.lisp }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp: [sbcl, ccl, ecl]
+    env:
+      CCL_VERSION: "1.14"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install SBCL and pyzmq
+      - name: Install ${{ matrix.lisp }} and pyzmq
         run: |
           sudo apt-get update
-          sudo apt-get install -y sbcl python3-zmq
+          sudo apt-get install -y python3-zmq
+          case "${{ matrix.lisp }}" in
+            sbcl) sudo apt-get install -y sbcl
+                  echo "LISP=sbcl --non-interactive --no-userinit --load" >> "$GITHUB_ENV" ;;
+            ecl)  sudo apt-get install -y ecl
+                  echo "LISP=ecl --norc --load" >> "$GITHUB_ENV" ;;
+            ccl)  curl -fsSL "https://github.com/Clozure/ccl/releases/download/v$CCL_VERSION/ccl-$CCL_VERSION-linuxx86.tar.gz" | tar -xz -C "$HOME"
+                  sudo ln -s "$HOME/ccl/lx86cl64" /usr/local/bin/ccl
+                  echo "LISP=ccl --batch --no-init --load" >> "$GITHUB_ENV" ;;
+          esac
 
-      - name: Install Quicklisp and Lisp dependencies
+      - name: Install Quicklisp
         run: |
           curl -fsSO https://beta.quicklisp.org/quicklisp.lisp
-          sbcl --non-interactive --load quicklisp.lisp \
-               --eval '(quicklisp-quickstart:install)' \
-               --eval '(ql:quickload (list "ironclad" "fiveam"))'
+          cat > /tmp/install-ql.lisp <<'LISP'
+          (load "quicklisp.lisp")
+          (funcall (intern "INSTALL" "QUICKLISP-QUICKSTART"))
+          (funcall (intern "QUICKLOAD" "QL") '("cffi" "bordeaux-threads" "babel" "ironclad" "fiveam"))
+          (uiop:quit 0)
+          LISP
+          $LISP /tmp/install-ql.lisp
 
       - name: Unit and integration tests
-        run: |
-          sbcl --non-interactive --load ~/quicklisp/setup.lisp \
-               --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
-               --eval '(asdf:test-system "zmtp")'
+        run: ZMTP_SYSTEM=zmtp $LISP ci/run.lisp
 
       - name: Interop tests against libzmq
         run: |
           python3 -c 'import zmq; print("libzmq", zmq.zmq_version(), "pyzmq", zmq.__version__)'
-          sbcl --non-interactive --load ~/quicklisp/setup.lisp \
-               --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
-               --eval '(asdf:test-system "zmtp/interop")'
+          ZMTP_SYSTEM=zmtp/interop $LISP ci/run.lisp
 
       - name: Examples
-        run: |
-          sbcl --non-interactive --load ~/quicklisp/setup.lisp \
-               --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
-               --eval '(asdf:test-system "zmtp/examples")'
+        run: ZMTP_SYSTEM=zmtp/examples $LISP ci/run.lisp
