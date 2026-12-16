@@ -89,6 +89,15 @@ them with `run-all` (CI runs them too):
 | `lazy-pirate` | `14-lazy-pirate.lisp` | reliable request/reply with `:rcvtimeo`, `:req-relaxed` and `:req-correlate` |
 | `event-loop` | `15-event-loop.lisp` | `poll` on raw file descriptors, and `:fd` inside SBCL's SERVE-EVENT |
 | `metadata-and-notifications` | `16-metadata-and-notifications.lisp` | `:metadata`, `message-property`, `:router-notify`, `:hello-msg`, `:disconnect-msg` |
+| `reusable-buffer` | `17-reusable-buffer.lisp` | `recv-into`: decoding binary messages from one reused buffer, and detecting truncation |
+| `paranoid-pirate` | `18-paranoid-pirate.lisp` | a broker that tracks workers with heartbeats and re-queues the jobs of workers that crash |
+| `clone-state` | `19-clone.lisp` | the Clone pattern: snapshot plus sequenced updates, without missing or repeating an update |
+| `back-pressure` | `20-back-pressure.lisp` | a slow subscriber: dropping at the high-water mark, blocking with `:xpub-nodrop`, and conflation |
+| `graceful-shutdown` | `21-graceful-shutdown.lisp` | `context-shutdown` to stop threads blocked in `recv`, `poll` or work, then `context-term` |
+| `python-interop` | `22-python-interop.lisp` | a pyzmq (libzmq) REQ client talking CURVE to a Lisp ROUTER, run as a child process; skipped without pyzmq |
+| `two-processes` | `23-two-processes.lisp` | a worker in a second SBCL process, PUSH/PULL over `ipc://`, with a startup timeout and a clean STOP |
+| `http-gateway` | `24-http-gateway.lisp` | HTTP clients → STREAM gateway → DEALER → REP workers |
+| `chat` | `25-chat.lisp` | a chat room: clients send on DEALER to a ROUTER, the server republishes on PUB |
 
 ## API
 

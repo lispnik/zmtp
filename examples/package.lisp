@@ -15,7 +15,9 @@
   (:export #:hello-world #:pub-sub #:pipeline #:router-dealer #:broker #:polling
            #:pair-signaling #:curve-security #:plain-and-zap #:monitoring
            #:pubsub-proxy #:last-value-cache #:stream-http #:lazy-pirate
-           #:event-loop #:metadata-and-notifications #:run-all))
+           #:event-loop #:metadata-and-notifications #:reusable-buffer
+           #:paranoid-pirate #:clone-state #:back-pressure #:graceful-shutdown
+           #:python-interop #:two-processes #:http-gateway #:chat #:run-all))
 
 (in-package #:zmtp-examples)
 
@@ -24,7 +26,9 @@
   (dolist (example '(hello-world pub-sub pipeline router-dealer broker polling
                      pair-signaling curve-security plain-and-zap monitoring
                      pubsub-proxy last-value-cache stream-http lazy-pirate
-                     event-loop metadata-and-notifications)
+                     event-loop metadata-and-notifications reusable-buffer
+                     paranoid-pirate clone-state back-pressure graceful-shutdown
+                     python-interop two-processes http-gateway chat)
                    t)
     (format t "~&~%=== ~(~A~) ===~%" example)
     (funcall example)))
