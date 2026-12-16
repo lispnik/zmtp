@@ -221,7 +221,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
 (defun engine-read-loop (e)
   (let* ((reader (stream-reader (conn-in (engine-conn e))))
          (m (engine-mechanism e))
-         (max (let ((v (engine-opt e :maxmsgsize))) (and v (>= v 0) v)))
+         (max (effective-maxmsgsize (engine-socket e)))
          (frame-limit (and max (+ max 64)))
          (frames '())
          (total 0))

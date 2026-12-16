@@ -23,6 +23,7 @@
 (define-zmtp-error address-in-use :eaddrinuse)
 (define-zmtp-error socket-closed :enotsock)
 (define-zmtp-error protocol-error :eproto)
+(define-zmtp-error too-many-sockets :emfile)
 
 (define-condition handshake-error (protocol-error)
   ((reply :initarg :reply :initform nil :reader handshake-error-reply

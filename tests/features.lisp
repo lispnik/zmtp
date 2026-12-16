@@ -852,3 +852,99 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
     (let ((all (zmtp:capabilities :all t)))
       (is (= 1 (count :draft all :key #'car)))
       (is (equal '(:draft . t) (assoc :draft all)) "the first entry wins, as in HAS"))))
+
+;;; Context options and CONTEXT-SHUTDOWN
+
+(test context-options-defaults-and-validation
+  (let ((ctx (make-context)))
+    (unwind-protect
+         (progn
+           (is (= 1023 (zmtp:context-option ctx :max-sockets)))
+           (is (eq t (zmtp:context-option ctx :blocky)))
+           (is (null (zmtp:context-option ctx :ipv6)))
+           (is (= -1 (zmtp:context-option ctx :max-msgsz)))
+           (is (null (zmtp:context-option ctx :thread-name-prefix)))
+           (setf (zmtp:context-option ctx :max-sockets) 5)
+           (is (= 5 (zmtp:context-option ctx :max-sockets)))
+           (signals zmtp:invalid-argument (zmtp:context-option ctx :no-such-option))
+           (signals zmtp:invalid-argument (setf (zmtp:context-option ctx :max-sockets) 0))
+           (signals zmtp:invalid-argument (setf (zmtp:context-option ctx :max-msgsz) -2))
+           (signals zmtp:invalid-argument (setf (zmtp:context-option ctx :thread-name-prefix) 7))
+           (signals zmtp:invalid-argument (make-context :bogus 1)))
+      (context-term ctx))))
+
+(test context-max-sockets
+  (let ((ctx (make-context :max-sockets 2)))
+    (unwind-protect
+         (let ((a (make-socket ctx :pair :linger 0))
+               (b (make-socket ctx :pair :linger 0)))
+           (declare (ignore b))
+           (signals zmtp:too-many-sockets (make-socket ctx :pair))
+           (close a)
+           (is (typep (make-socket ctx :pair :linger 0) 'zmtp:socket)
+               "a closed socket no longer counts"))
+      (context-term ctx))))
+
+(test context-ipv6-and-blocky-set-socket-defaults
+  (let ((ctx (make-context :ipv6 t :blocky nil)))
+    (unwind-protect
+         (let ((s (make-socket ctx :push))
+               (own (make-socket ctx :push :linger 100 :ipv6 nil)))
+           (is (eq t (socket-option s :ipv6)))
+           (is (= 0 (socket-option s :linger)) ":blocky nil means :linger 0")
+           (is (null (socket-option own :ipv6)) "socket options override the context's")
+           (is (= 100 (socket-option own :linger))))
+      (context-term ctx))))
+
+(test context-max-msgsz-limits-every-socket
+  (let ((ctx (make-context :max-msgsz 100)))
+    (unwind-protect
+         (let* ((pull (make-socket ctx :pull :linger 0 :rcvtimeo 500))
+                (ep (bind pull "tcp://127.0.0.1:*"))
+                (push (make-socket ctx :push :linger 0)))
+           (is (= 100 (zmtp::effective-maxmsgsize pull)))
+           (setf (socket-option pull :maxmsgsize) 50)
+           (is (= 50 (zmtp::effective-maxmsgsize pull)) "the smaller limit applies")
+           (setf (socket-option pull :maxmsgsize) -1)
+           (connect push ep)
+           (send push (make-array 80 :element-type '(unsigned-byte 8)))
+           (is (= 80 (length (recv pull))))
+           ;; Too big: the connection is dropped instead of delivering it.
+           (send push (make-array 200 :element-type '(unsigned-byte 8)))
+           (signals zmtp:again (recv pull)))
+      (context-term ctx))))
+
+(test context-thread-name-prefix
+  (let ((ctx (make-context :thread-name-prefix "orders")))
+    (unwind-protect
+         (let ((s (make-socket ctx :pull :linger 0)))
+           (bind s "tcp://127.0.0.1:*")
+           (is (find-if (lambda (th) (eql 0 (search "orders/" (sb-thread:thread-name th))))
+                        (sb-thread:list-all-threads))))
+      (context-term ctx))))
+
+(test context-shutdown-wakes-calls-but-keeps-sockets-open
+  (let* ((ctx (make-context))
+         (pull (make-socket ctx :pull :linger 0))
+         (result nil))
+    (bind pull "inproc://shutdown")
+    (let ((thread (sb-thread:make-thread
+                   (lambda () (handler-case (recv pull) (zmtp:terminated () (setf result :terminated)))))))
+      (sleep 0.1)
+      (zmtp:context-shutdown ctx)
+      (sb-thread:join-thread thread :default nil :timeout 2)
+      (is (eq :terminated result) "a blocked RECV wakes with TERMINATED")
+      (is (not (zmtp::socket-closed-p pull)) "the socket stays open")
+      (signals zmtp:terminated (send pull "x"))
+      (signals zmtp:terminated (make-socket ctx :push))
+      (is (eq t (close pull)) "CLOSE still works")
+      (zmtp:context-shutdown ctx)                    ; idempotent
+      (context-term ctx :timeout 1000))))
+
+(test make-socket-with-a-bad-option-does-not-use-up-a-slot
+  (let ((ctx (make-context :max-sockets 1)))
+    (unwind-protect
+         (progn
+           (signals zmtp:invalid-argument (make-socket ctx :pair :no-such-option 1))
+           (is (typep (make-socket ctx :pair :linger 0) 'zmtp:socket)))
+      (context-term ctx))))

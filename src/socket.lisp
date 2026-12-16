@@ -4,6 +4,10 @@
 
 ;;; Context
 
+(defparameter +default-context-options+
+  '(:max-sockets 1023 :ipv6 nil :blocky t :max-msgsz -1 :thread-name-prefix nil)
+  "Context options (libzmq's zmq_ctx_set) and their defaults, as in libzmq.")
+
 (defclass context ()
   ((mutex :initform (sb-thread:make-mutex :name "zmtp context") :reader context-mutex)
    (sockets :initform '() :accessor context-sockets)
@@ -12,14 +16,60 @@
    (terminated :initform nil :accessor context-terminated)
    (zap-handler :initarg :zap-handler :initform nil :accessor context-zap-handler
                 :documentation "ZAP hook: (lambda (request-plist)) -> (values status user-id metadata).")
+   (options :initform (copy-list +default-context-options+) :accessor context-options)
    (threads :initform '() :accessor context-threads)))
 
-(defun make-context (&key zap-handler)
-  (make-instance 'context :zap-handler zap-handler))
+(defun make-context (&rest options &key zap-handler &allow-other-keys)
+  "Make a context.  OPTIONS are context options (see CONTEXT-OPTION):
+:max-sockets (1023), :ipv6 (NIL), :blocky (T), :max-msgsz (-1 = no limit) and
+:thread-name-prefix (NIL), plus :zap-handler."
+  (let ((ctx (make-instance 'context :zap-handler zap-handler)))
+    (loop for (k v) on options by #'cddr
+          unless (eq k :zap-handler)
+            do (setf (context-option ctx k) v))
+    ctx))
+
+(defun context-option (ctx key)
+  "The value of context option KEY (like zmq_ctx_get): :max-sockets, :ipv6, :blocky,
+:max-msgsz, :thread-name-prefix, or :zap-handler."
+  (case key
+    (:zap-handler (context-zap-handler ctx))
+    (t (multiple-value-bind (indicator value)
+           (get-properties (context-options ctx) (list key))
+         (unless indicator
+           (zerror 'invalid-argument "Unknown context option ~S" key))
+         value))))
+
+(defun (setf context-option) (value ctx key)
+  "Set context option KEY (like zmq_ctx_set).
+:max-sockets   most sockets the context may have open at once (closed sockets
+               still sending in the background do not count); MAKE-SOCKET beyond
+               it signals TOO-MANY-SOCKETS.
+:ipv6          the :ipv6 option of sockets created afterwards.
+:blocky        NIL gives sockets created afterwards :linger 0, so neither CLOSE
+               nor CONTEXT-TERM ever waits to send queued messages.
+:max-msgsz     a limit on message size for every socket, on top of each socket's
+               own :maxmsgsize (the smaller applies); -1 for none.
+:thread-name-prefix  a string put in front of the names of threads started
+               afterwards (\"PREFIX/zmtp connection\"), to tell contexts apart.
+:zap-handler   the ZAP hook (see MAKE-CONTEXT)."
+  (flet ((bad () (zerror 'invalid-argument "Bad value for context option ~S: ~S" key value)))
+    (case key
+      (:zap-handler (setf (context-zap-handler ctx) value)
+       (return-from context-option value))
+      (:max-sockets (unless (and (integerp value) (plusp value)) (bad)))
+      (:max-msgsz (unless (and (integerp value) (>= value -1)) (bad)))
+      (:thread-name-prefix (unless (or (null value) (stringp value)) (bad)))
+      ((:ipv6 :blocky))
+      (t (zerror 'invalid-argument "Unknown context option ~S" key)))
+    (sb-thread:with-mutex ((context-mutex ctx))
+      (setf (getf (context-options ctx) key) value))))
 
 (defun context-spawn (ctx name fn)
   "Start a background thread tracked by CTX so CONTEXT-TERM can join it."
-  (let ((thread (spawn name (lambda () (with-ignored-errors (name) (funcall fn))))))
+  (let* ((prefix (getf (context-options ctx) :thread-name-prefix))
+         (name (if prefix (format nil "~A/~A" prefix name) name))
+         (thread (spawn name (lambda () (with-ignored-errors (name) (funcall fn))))))
     (sb-thread:with-mutex ((context-mutex ctx))
       (setf (context-threads ctx)
             (cons thread (delete-if-not #'sb-thread:thread-alive-p (context-threads ctx)))))
@@ -95,12 +145,36 @@
 OPTIONS is a plist of socket options, e.g. :sndhwm 100 :subscribe \"\"."
   (when (context-terminated context)
     (zerror 'terminated "Context terminated"))
-  (let ((s (make-instance (socket-class-for-type type) :context context :type type)))
-    (loop for (k v) on options by #'cddr
-          do (setf (socket-option s k) v))
+  (let ((s (make-instance (socket-class-for-type type) :context context :type type))
+        (copts (context-options context)))
+    ;; Context-wide defaults first, so the caller's options override them.
+    (when (getf copts :ipv6)
+      (setf (gethash :ipv6 (socket-options s)) t))
+    (unless (getf copts :blocky)
+      (setf (gethash :linger (socket-options s)) 0))
+    ;; Take a slot under :max-sockets before setting options (some, like :fd,
+    ;; allocate resources), and give it back if an option is refused.
     (sb-thread:with-mutex ((context-mutex context))
+      (let ((max (getf (context-options context) :max-sockets)))
+        (when (>= (count-if-not #'socket-closed-p (context-sockets context)) max)
+          (zerror 'too-many-sockets "The context already has ~D sockets (:max-sockets)" max)))
       (push s (context-sockets context)))
+    (let ((ok nil))
+      (unwind-protect
+           (progn (loop for (k v) on options by #'cddr
+                        do (setf (socket-option s k) v))
+                  (setf ok t))
+        (unless ok
+          (close s :linger 0))))
     s))
+
+(defun effective-maxmsgsize (s)
+  "The message size limit for S: the smaller of its :maxmsgsize and its context's
+:max-msgsz, or NIL if neither is set."
+  (let ((limits (remove-if-not (lambda (v) (and (integerp v) (>= v 0)))
+                               (list (opt s :maxmsgsize)
+                                     (getf (context-options (socket-context s)) :max-msgsz)))))
+    (and limits (reduce #'min limits))))
 
 (defun check-socket (s)
   (when (socket-closed-p s)
@@ -455,10 +529,11 @@ already the peer's and stay readable.  CONTEXT-TERM waits for lingering sockets
 
 ;;; Context termination
 
-(defun context-term (ctx &key (timeout 5000))
-  "Terminate CTX: blocking calls on its sockets signal TERMINATED, all sockets are
-closed, and background threads, including those still sending a closed socket's
-queued messages (see CLOSE and :linger), are joined for up to TIMEOUT ms."
+(defun context-shutdown (ctx)
+  "Like zmq_ctx_shutdown: every call blocked on one of CTX's sockets, and every later
+call on them except CLOSE, signals TERMINATED, and no new socket can be made, but
+the sockets stay open.  Threads can then notice, close their own sockets and exit
+before CONTEXT-TERM, which also does this, cleans up.  Idempotent."
   (let (sockets)
     (sb-thread:with-mutex ((context-mutex ctx))
       (setf (context-terminated ctx) t
@@ -467,6 +542,13 @@ queued messages (see CLOSE and :linger), are joined for up to TIMEOUT ms."
       (with-socket-lock (s)
         (setf (socket-terminated s) t)
         (notify (socket-sig s))))
+    sockets))
+
+(defun context-term (ctx &key (timeout 5000))
+  "Terminate CTX: blocking calls on its sockets signal TERMINATED, all sockets are
+closed, and background threads, including those still sending a closed socket's
+queued messages (see CLOSE and :linger), are joined for up to TIMEOUT ms."
+  (let ((sockets (context-shutdown ctx)))
     (dolist (s sockets)
       (with-ignored-errors ("close on term") (close s)))
     (let ((deadline (+ (now-ms) timeout)))

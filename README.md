@@ -94,7 +94,9 @@ them with `run-all` (CI runs them too):
 
 | Function | Notes |
 |---|---|
-| `make-context &key zap-handler`, `context-term`, `with-context` | `context-term` wakes blocked calls (`terminated`), closes sockets, joins threads |
+| `make-context &key zap-handler max-sockets ipv6 blocky max-msgsz thread-name-prefix`, `context-term`, `with-context` | `context-term` wakes blocked calls (`terminated`), closes sockets, joins threads; see context options below |
+| `context-option ctx key`, `(setf context-option)` | like `zmq_ctx_get`/`zmq_ctx_set` |
+| `context-shutdown ctx` | like `zmq_ctx_shutdown`: blocked and later calls signal `terminated`, but sockets stay open so threads can close their own; `context-term` then cleans up |
 | `make-socket ctx type &rest options`, `close s &key linger`, `with-socket` | types: `:pair :pub :sub :xpub :xsub :req :rep :dealer :router :push :pull :stream`. Like `zmq_close`, `close` returns at once: messages queued for tcp/ipc peers are sent in the background for up to `:linger` ms (-1 = while the peer stays connected), inproc ones stay readable by the peer, and `context-term` waits for lingering sockets up to its `:timeout`. Listening ports, ipc files and inproc names are released at once, so they can be bound again while the old socket lingers |
 | `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `tcp://[::1]:port`, `tcp://[fe80::1%en0]:port`, `ipc:///path`, `inproc://name` |
 | `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background, trying each address of a host name in turn |
@@ -319,7 +321,24 @@ connection's socket, cannot be closed or removed.
 
 Errors are conditions under `zmtp-error`: `again` (EAGAIN), `fsm-error`, `terminated`,
 `not-supported`, `host-unreachable`, `invalid-argument`, `address-in-use`,
-`socket-closed`, `protocol-error`, `handshake-error`.
+`socket-closed`, `protocol-error`, `handshake-error`, `too-many-sockets` (EMFILE).
+
+Context options (libzmq's `zmq_ctx_set`, same defaults), given to `make-context` or set
+with `(setf context-option)`:
+
+- `:max-sockets` (1023) — the most sockets the context may have open; `make-socket`
+  beyond it signals `too-many-sockets`. Closed sockets still sending in the background
+  don't count.
+- `:ipv6` (NIL) — the default `:ipv6` for sockets created afterwards.
+- `:blocky` (T) — NIL gives sockets created afterwards `:linger 0`, so neither `close`
+  nor `context-term` ever waits to send queued messages.
+- `:max-msgsz` (-1, none) — a message size limit for every socket; with a socket's own
+  `:maxmsgsize` too, the smaller applies.
+- `:thread-name-prefix` (NIL) — put in front of the names of the context's threads
+  (`"orders/zmtp connection"`), to tell contexts apart in a debugger.
+
+libzmq's I/O-thread options (`ZMQ_IO_THREADS`, thread priority, scheduling and CPU
+affinity) have no equivalent: each connection has its own threads instead.
 
 ## Design
 

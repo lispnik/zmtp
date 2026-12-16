@@ -6,7 +6,7 @@
   (:export
    ;; context
    #:context #:make-context #:context-term #:with-context #:*zap-handler*
-   #:context-zap-handler
+   #:context-zap-handler #:context-option #:context-shutdown
    ;; sockets
    #:socket #:make-socket #:close #:with-socket #:socket-type
    #:bind #:connect #:unbind #:disconnect
@@ -20,7 +20,7 @@
    ;; conditions
    #:zmtp-error #:zmtp-error-code
    #:again #:fsm-error #:terminated #:not-supported #:host-unreachable
-   #:invalid-argument #:address-in-use #:protocol-error #:handshake-error
+   #:invalid-argument #:address-in-use #:too-many-sockets #:protocol-error #:handshake-error
    #:socket-closed
    ;; low level (exported for tests and advanced use)
    #:*debug*))
