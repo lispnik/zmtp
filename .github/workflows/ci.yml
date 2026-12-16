@@ -17,7 +17,7 @@ jobs:
     env:
       CCL_VERSION: "1.14"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install ${{ matrix.lisp }} and pyzmq
         run: |
