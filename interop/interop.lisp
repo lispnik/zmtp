@@ -139,8 +139,10 @@
                     (zmtp:recv-multipart dealer))))
       (let ((status (finish-peer peer)))
         (is (uiop:string-prefix-p "OK" status))
-        ;; libzmq saw our Identity property.
-        (is (search (ironclad:byte-array-to-hex-string (ostr "lisp-dealer")) status))))))
+        ;; libzmq saw our Identity property.  (Hex by hand: ironclad's
+        ;; byte-array-to-hex-string returns garbage on Ubuntu's ECL.)
+        (is (search (format nil "~(~{~2,'0x~}~)" (coerce (ostr "lisp-dealer") 'list))
+                    status))))))
 
 (test libzmq-dealer-to-lisp-router
   (with-ctx ()
