@@ -256,6 +256,25 @@
       (is (< (- (get-internal-real-time) start) (* 2 internal-time-units-per-second))
           "close and context-term returned promptly"))))
 
+;;; Monitor helpers (used from here on)
+
+(defun monitored (s)
+  "Start monitoring S; returns the PAIR socket its events arrive on."
+  (let ((ep (fresh-endpoint :inproc))
+        (mon (sock :pair)))
+    (zmtp:socket-monitor s ep)
+    (connect mon ep)
+    mon))
+
+(defun events-until (mon event &key (limit 20))
+  "Read events up to and including EVENT.  Returns a list of (event value endpoint)."
+  (let ((seen '()))
+    (dotimes (i limit (nreverse seen))
+      (let ((e (handler-case (multiple-value-list (zmtp:recv-event mon))
+                 (zmtp:again () (return (nreverse seen))))))
+        (push e seen)
+        (when (eq (first e) event) (return (nreverse seen)))))))
+
 (test connect-timeout-retries
   (with-ctx ()
     (let* ((push (sock :push :connect-timeout 150 :reconnect-ivl 50))
@@ -294,23 +313,6 @@
           (is (string= "to the v6 wildcard" (recv-string pull)))))))
 
 ;;; Monitor events
-
-(defun monitored (s)
-  "Start monitoring S; returns the PAIR socket its events arrive on."
-  (let ((ep (fresh-endpoint :inproc))
-        (mon (sock :pair)))
-    (zmtp:socket-monitor s ep)
-    (connect mon ep)
-    mon))
-
-(defun events-until (mon event &key (limit 20))
-  "Read events up to and including EVENT.  Returns a list of (event value endpoint)."
-  (let ((seen '()))
-    (dotimes (i limit (nreverse seen))
-      (let ((e (handler-case (multiple-value-list (zmtp:recv-event mon))
-                 (zmtp:again () (return (nreverse seen))))))
-        (push e seen)
-        (when (eq (first e) event) (return (nreverse seen)))))))
 
 (test monitor-event-codec
   (let ((frame (zmtp::encode-monitor-event :handshake-succeeded #x01020304)))
