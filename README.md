@@ -102,6 +102,7 @@ them with `run-all` (CI runs them too):
 | `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background, trying each address of a host name in turn |
 | `send s data &key more dontwait`, `recv s &key dontwait` → `(values octets more-p)` | data: octet vector, string (UTF-8) or NIL. Octet vectors are not copied (zero-copy): don't modify one after sending it. Over inproc the receivers get that same array, shared by every subscriber of a PUB, so treat received arrays as read-only there |
 | `send-multipart`, `recv-multipart`, `recv-string` | |
+| `recv-into s buffer &key start end dontwait` → `(values size more-p)` | like `zmq_recv`: copies the next frame into your octet vector so you can reuse one buffer. SIZE is the frame's full length; a longer frame is truncated to fit. (The library still allocates each frame as it arrives, as libzmq does internally.) |
 | `message-property s name` → string or NIL, `message-metadata s` → alist | properties of the message last received on `s` (like `zmq_msg_gets`); see below |
 | `subscribe`, `unsubscribe` | SUB/XSUB |
 | `socket-option s key`, `(setf socket-option)` | see below |

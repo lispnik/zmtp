@@ -406,6 +406,22 @@ can then be retried."
             (setf (socket-send-buffer s) '())))
       t)))
 
+(defun recv-into (s buffer &key (start 0) end dontwait)
+  "Receive one frame into BUFFER, an octet vector, from START to END (default: its
+length), like zmq_recv.  Returns (values size more-p): SIZE is the frame's full
+length.  If that is more than the space given, only what fits is stored and the
+rest is discarded; compare SIZE with the space to detect it.  Lets a program
+reuse one buffer instead of keeping a fresh array per frame."
+  (unless (typep buffer '(vector (unsigned-byte 8)))
+    (zerror 'invalid-argument "RECV-INTO needs an octet vector, not ~S" (type-of buffer)))
+  (let ((end (or end (length buffer))))
+    (unless (<= 0 start end (length buffer))
+      (zerror 'invalid-argument "Bad bounds ~D..~D for a buffer of ~D octets"
+              start end (length buffer)))
+    (multiple-value-bind (frame more) (recv s :dontwait dontwait)
+      (replace buffer frame :start1 start :end1 end)
+      (values (length frame) more))))
+
 (defun message-metadata (s)
   "The properties of the connection the message last received by RECV on S came
 from, as an alist of (name . octets): the peer's handshake metadata (Socket-Type,

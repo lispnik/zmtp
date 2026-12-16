@@ -948,3 +948,42 @@ the cons REQUESTS.  Returns the thread; it ends when the context is terminated."
            (signals zmtp:invalid-argument (make-socket ctx :pair :no-such-option 1))
            (is (typep (make-socket ctx :pair :linger 0) 'zmtp:socket)))
       (context-term ctx))))
+
+;;; RECV-INTO
+
+(test recv-into-fills-a-buffer-like-zmq-recv
+  (let ((ctx (make-context)))
+    (unwind-protect
+         (let ((pull (make-socket ctx :pull :linger 0 :rcvtimeo 1000))
+               (push (make-socket ctx :push :linger 0))
+               (buf (make-array 8 :element-type '(unsigned-byte 8) :initial-element 0)))
+           (bind pull "inproc://recv-into")
+           (connect push "inproc://recv-into")
+           ;; Fits: the frame's size, and the octets in place.
+           (send push "abc")
+           (multiple-value-bind (size more) (zmtp:recv-into pull buf)
+             (is (= 3 size))
+             (is (null more))
+             (is (equalp #(97 98 99 0 0 0 0 0) buf)))
+           ;; Too long: truncated, but the full size is reported.
+           (send push "0123456789")
+           (is (= 10 (zmtp:recv-into pull buf)))
+           (is (equalp (map 'vector #'char-code "01234567") buf))
+           ;; START and END, and multipart frames one at a time.
+           (fill buf 0)
+           (send-multipart push '("xy" "z"))
+           (multiple-value-bind (size more) (zmtp:recv-into pull buf :start 2 :end 4)
+             (is (= 2 size))
+             (is (eq t more)))
+           (multiple-value-bind (size more) (zmtp:recv-into pull buf :start 6)
+             (is (= 1 size))
+             (is (null more)))
+           (is (equalp #(0 0 120 121 0 0 122 0) buf))
+           ;; A reusable buffer with a fill pointer works too.
+           (let ((adjustable (make-array 4 :element-type '(unsigned-byte 8) :fill-pointer 4)))
+             (send push "hi")
+             (is (= 2 (zmtp:recv-into pull adjustable))))
+           (signals zmtp:again (zmtp:recv-into pull buf :dontwait t))
+           (signals zmtp:invalid-argument (zmtp:recv-into pull (make-string 4)))
+           (signals zmtp:invalid-argument (zmtp:recv-into pull buf :start 5 :end 3)))
+      (context-term ctx))))

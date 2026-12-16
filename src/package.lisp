@@ -11,7 +11,7 @@
    #:socket #:make-socket #:close #:with-socket #:socket-type
    #:bind #:connect #:unbind #:disconnect
    #:socket-option #:subscribe #:unsubscribe
-   #:send #:recv #:recv-string #:send-multipart #:recv-multipart
+   #:send #:recv #:recv-into #:recv-string #:send-multipart #:recv-multipart
    #:message-metadata #:message-property #:has #:capabilities
    #:poll #:proxy
    #:socket-monitor #:recv-event
