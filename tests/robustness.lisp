@@ -150,3 +150,24 @@
                        (is (equalp (subseq context 0 16) (nth-value 1 (zmtp::parse-command body))))
                        (return))))))
           (close-raw-stream st))))))
+
+;;; Memory a peer can pin before authenticating
+
+(test handshake-rejects-large-commands
+  ;; Before the handshake is done a command may not exceed 64 KiB: a peer that
+  ;; declares more is dropped at once rather than given a buffer to fill.
+  (with-ctx ()
+    (let* ((pair (sock :pair)) (ep (bind-fresh pair :tcp)))
+      (multiple-value-bind (st raw) (raw-tcp-client ep)
+        (unwind-protect
+             (progn
+               (write-sequence (zmtp::make-greeting "NULL" nil) st)
+               ;; A long command frame header claiming 65537 octets, and no body.
+               (write-sequence (octs 6 0 0 0 0 0 1 0 1) st)
+               (finish-output st)
+               (raw-peer-read-greeting st)
+               (let ((start (zmtp::now-ms)))
+                 (is (read-available-p raw 2000))
+                 (is (null (ignore-errors (loop (unless (read-byte st nil nil) (return nil))))))
+                 (is (< (- (zmtp::now-ms) start) 2000) "dropped, not left waiting")))
+          (close-raw-stream st))))))

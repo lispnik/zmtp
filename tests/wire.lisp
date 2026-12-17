@@ -121,15 +121,23 @@ bytes one READ at a time like a slow socket would."
 
 (test read-frame-allocates-as-data-arrives
   ;; A header declaring 2^40 octets must not make us allocate 2^40 octets: the
-  ;; body is read in bounded chunks, and the peer's EOF ends it.
+  ;; body goes into a buffer that grows with what arrives (to at most four times
+  ;; that), and the peer's EOF ends it.
   (let* ((requests '())
          (data (zmtp::concat-octets (octs 2 0 0 1 0 0 0 0 0)
                                     (make-array (* 3 1024 1024) :element-type '(unsigned-byte 8))))
          (inner (zmtp::vector-reader data))
-         (reader (lambda (n) (push n requests) (funcall inner n))))
+         (reader (lambda (n &rest into) (push n requests) (apply inner n into))))
     (signals end-of-file (zmtp::read-frame reader))
-    (is (<= (reduce #'max requests) (* 1024 1024)))
-    (is (<= (length requests) 6)))
+    ;; The body requests add up to the buffer's final size.
+    (is (<= (reduce #'+ (butlast requests 2)) (* 4 3 1024 1024)))
+    (is (<= (length requests) 8)))
+  ;; A header and nothing else costs one initial buffer.
+  (let* ((requests '())
+         (inner (zmtp::vector-reader (octs 2 0 0 1 0 0 0 0 0)))
+         (reader (lambda (n &rest into) (push n requests) (apply inner n into))))
+    (signals end-of-file (zmtp::read-frame reader))
+    (is (= (* 64 1024) (first requests))))
   ;; A large frame that does arrive is assembled intact.
   (let* ((body (let ((v (make-array (+ (* 2 1024 1024) 7) :element-type '(unsigned-byte 8))))
                  (dotimes (i (length v) v) (setf (aref v i) (mod (* i 31) 251)))))
@@ -148,8 +156,8 @@ bytes one READ at a time like a slow socket would."
     (flet ((read-with (max-size)
              (let* ((requests '())
                     (inner (zmtp::vector-reader wire))
-                    (reader (lambda (n) (push n requests) (funcall inner n))))
+                    (reader (lambda (n &rest into) (push n requests) (apply inner n into))))
                (is (equalp body (zmtp::read-frame reader :max-size max-size)))
                (reduce #'max requests))))
       (is (= (length body) (read-with (* 4 1024 1024))) "within the limit: one read")
-      (is (<= (read-with nil) (* 1024 1024)) "no limit: bounded chunks"))))
+      (is (< (read-with nil) (length body)) "no limit: a growing buffer"))))

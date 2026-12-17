@@ -7,7 +7,10 @@
 
 (in-package #:zmtp)
 
-(defconstant +handshake-max-frame+ (* 1024 1024))
+;;; The largest command a peer may send before the handshake is done, which is
+;;; what an unauthenticated connection can make us allocate.  CURVE's INITIATE
+;;; and READY, metadata included, are far smaller.
+(defconstant +handshake-max-frame+ (* 64 1024))
 
 ;;; Raw socket I/O
 ;;;
