@@ -43,8 +43,10 @@ Returns (values body more command).")
   (error 'handshake-error :message (apply #'format nil fmt args)))
 
 (defun error-command (reason)
-  (let ((r (ascii-octets reason)))
-    (make-command "ERROR" (octets (min 255 (length r))) (subseq r 0 (min 255 (length r))))))
+  "An ERROR command carrying REASON (a string or octets), truncated to 255 octets."
+  (let* ((r (to-octets reason))
+         (n (min 255 (length r))))
+    (make-command "ERROR" (octets n) (subseq r 0 n))))
 
 (defun local-metadata (m)
   (with-slots (socket-type routing-id metadata) m
@@ -84,8 +86,45 @@ Returns (values body more command).")
                     (ignore-errors (nth-value 0 (parse-command body)))))
   (nth-value 1 (parse-command body)))
 
+;;; ZMQ_PROTOCOL_ERROR_ZAP_INVALID_STATUS_CODE, the value libzmq's monitor gives
+;;; :handshake-failed-protocol for a ZAP reply with a status other than 200/300/400/500.
+(defconstant +protocol-error-zap-invalid-status-code+ #x20000004)
+
+(define-condition zap-failure (handshake-error)
+  ((value :initarg :value :initform 0 :reader zap-failure-value
+          :documentation "The monitor event value: the ZAP status code (300, 400, 500)
+for an authentication failure, else a ZMQ_PROTOCOL_ERROR_ZAP_* code."))
+  (:documentation "A handshake failed because of the ZAP handler's answer."))
+
+(defun handshake-error-value (c)
+  "The value for the monitor event that reports the handshake failure C: the ZAP status
+code (or ZAP protocol error code) for a ZAP failure, as in libzmq, else 0."
+  (if (typep c 'zap-failure) (zap-failure-value c) 0))
+
+(defun zap-status-code (status)
+  "STATUS as one of the strings \"200\" \"300\" \"400\" \"500\", or NIL if it is anything
+else.  Like libzmq, only those four are valid ZAP status codes."
+  (let ((code (typecase status
+                (integer (format nil "~D" status))
+                (string status)
+                ((vector (unsigned-byte 8))
+                 (and (every (lambda (b) (< 31 b 127)) status) (octets-ascii (to-octets status))))
+                (t nil))))
+    (and code (find code '("200" "300" "400" "500") :test #'string=))))
+
+(defun zap-user-id (user-id)
+  "The ZAP handler's user id as a string (\"\" for none); invalid UTF-8 octets are replaced."
+  (etypecase user-id
+    (null "")
+    (string user-id)
+    ((vector (unsigned-byte 8)) (octets-to-string (to-octets user-id) :replace-invalid t))))
+
 (defun zap-authenticate (m mechanism credentials)
-  "Run the ZAP hook, if any.  On rejection signal HANDSHAKE-ERROR carrying an ERROR reply.
+  "Run the ZAP hook, if any.  On rejection signal ZAP-FAILURE (a HANDSHAKE-ERROR).
+As in libzmq: 200 accepts; 300 (temporary failure) closes without an ERROR command;
+400 and 500 send ERROR with the status code; any other status is a ZAP protocol error,
+closing without ERROR.  A handler that signals an error, or whose user id is unusable,
+counts as 500.
 Without a hook the peer is accepted, unless :zap-enforce-domain is set (libzmq 4.3's
 ZMQ_ZAP_ENFORCE_DOMAIN): then the handshake fails.  NULL only gets here when the socket
 has a :zap-domain; PLAIN and CURVE always do, so enforcement applies to them even
@@ -98,19 +137,33 @@ without a domain, as in libzmq."
             (error 'zmtp-error :code :efault
                                :message (format nil "No ZAP handler for ~A peer (:zap-enforce-domain)" mechanism))
             (setf (mechanism-user-id m) ""))
-        (multiple-value-bind (status user-id metadata)
-            (funcall zap-handler
-                     (list :domain zap-domain :address peer-address
-                           :routing-id (or routing-id (make-octets 0))
-                           :mechanism mechanism :credentials credentials))
-          (let ((code (if (integerp status) (format nil "~D" status) (string status))))
-            (unless (string= code "200")
-              (error 'handshake-error
-                     :message (format nil "ZAP rejected ~A peer: ~A" mechanism code)
-                     :auth t
-                     :reply (error-command code)))
-            (setf (mechanism-user-id m) (or user-id "")
-                  (mechanism-zap-metadata m) metadata))))))
+        (multiple-value-bind (code user-id metadata)
+            (handler-case
+                (multiple-value-bind (status user-id metadata)
+                    (funcall zap-handler
+                             (list :domain zap-domain :address peer-address
+                                   :routing-id (or routing-id (make-octets 0))
+                                   :mechanism mechanism :credentials credentials))
+                  (let ((code (zap-status-code status)))
+                    (values code (if (equal code "200") (zap-user-id user-id) "") metadata)))
+              (error (c)
+                (debug-log "ZAP handler failed: ~A" c)
+                (values "500" "" nil)))
+          (cond ((null code)
+                 (error 'zap-failure
+                        :message (format nil "ZAP handler gave an invalid status code for ~A peer"
+                                         mechanism)
+                        :value +protocol-error-zap-invalid-status-code+))
+                ((string= code "200")
+                 (setf (mechanism-user-id m) user-id
+                       (mechanism-zap-metadata m) metadata))
+                (t
+                 (error 'zap-failure
+                        :message (format nil "ZAP rejected ~A peer: ~A" mechanism code)
+                        :auth t
+                        :value (parse-integer code)
+                        ;; 300 is a temporary failure: disconnect without ERROR (RFC 27, libzmq).
+                        :reply (and (string/= code "300") (error-command code)))))))))
 
 ;;; NULL
 

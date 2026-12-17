@@ -313,6 +313,9 @@ to it using the ZAP protocol (RFC 27), as in libzmq; a REP or ROUTER handler the
 `["1.0", request-id, domain, address, identity, mechanism, credentials...]` and replies
 `["1.0", request-id, status-code, status-text, user-id, metadata]`. Requests time out
 after 10 s, and a handler that fails or answers malformed replies counts as `"500"`.
+As in libzmq, `"300"` (temporary failure) closes the connection without an ERROR
+command, `"400"` and `"500"` send ERROR, and any other status code fails the handshake
+as a protocol error.
 With neither, every peer is accepted (unless `:zap-enforce-domain` is set). As in libzmq, a NULL-mechanism socket consults ZAP
 only when its `:zap-domain` is set.
 
