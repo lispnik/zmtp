@@ -7,7 +7,11 @@
 
 (in-package #:zmtp)
 
-(defconstant +handshake-max-frame+ (* 1024 1024))
+;;; The largest command a peer may send before the handshake is done.  Its
+;;; buffer grows only as the data arrives (READ-FRAME's TRUST-MAX-SIZE is off),
+;;; so a quiet connection holds at most 64 KiB; the limit still leaves room
+;;; for large metadata in READY or INITIATE.
+(defconstant +handshake-max-frame+ (* 256 1024))
 
 ;;; Raw socket I/O
 ;;;
@@ -20,6 +24,9 @@
   (out-fd -1)                           ; the dup() the output stream owns
   (lock (make-mutex "zmtp conn"))
   (closed nil)
+  ;; NIL while a writer thread may be using OUT; :EXITED once it has stopped;
+  ;; :CLOSES-OUT when it did not stop in time and must close OUT itself on exit.
+  (writer-state nil)
   (peer-address ""))
 
 (defun peer-address-string (raw)
@@ -47,26 +54,46 @@
     (unless (conn-closed conn)
       (ignore-errors (raw-shutdown (conn-raw conn))))))
 
+(defun close-fd-stream (stream fd)
+  "Close STREAM, which owns FD.  Returns NIL, or an errno (possibly 0) on failure."
+  (handler-case (progn (cl:close stream :abort t) nil)
+    (error ()
+      ;; Some Lisps (ECL, after a write to a closed peer failed) signal here
+      ;; without closing the descriptor: close it.
+      (prog1 (errno)
+        #+ecl (sys-close fd)
+        #-ecl fd))))
+
 (defun conn-close (conn)
-  "Close CONN's fds.  Returns NIL, or an errno (possibly 0 when unknown) if closing
-one of them failed."
+  "Close CONN's fds (the output one is left to the writer thread if it has been
+handed over, see CONN-LEAVE-OUT-TO-WRITER).  Returns NIL, or an errno (possibly
+0 when unknown) if closing one of them failed."
   (with-mutex ((conn-lock conn))
     (unless (conn-closed conn)
       (setf (conn-closed conn) t)
       (ignore-errors (raw-shutdown (conn-raw conn)))
       ;; The streams close the fds; the raw socket must not close them again.
       (setf (raw-socket-closed (conn-raw conn)) t)
-      (let ((failed nil))
-        (loop for stream in (list (conn-out conn) (conn-in conn))
-              for fd in (list (conn-out-fd conn) (raw-fd (conn-raw conn)))
-              do (handler-case (cl:close stream :abort t)
-                   (error ()
-                     ;; Some Lisps (ECL, after a write to a closed peer failed)
-                     ;; signal here without closing the descriptor: close it.
-                     (setf failed (or failed (errno)))
-                     #+ecl (sys-close fd)
-                     #-ecl fd)))
-        failed))))
+      (let ((out-failed (unless (eq (conn-writer-state conn) :closes-out)
+                          (close-fd-stream (conn-out conn) (conn-out-fd conn))))
+            (in-failed (close-fd-stream (conn-in conn) (raw-fd (conn-raw conn)))))
+        (or out-failed in-failed)))))
+
+(defun conn-leave-out-to-writer (conn)
+  "The writer thread did not stop in time: rather than close the output fd under
+it (its number could be reused by a new connection while it still writes), let
+it close that fd as it exits.  Returns T if handed over, NIL if it already exited."
+  (with-mutex ((conn-lock conn))
+    (unless (eq (conn-writer-state conn) :exited)
+      (setf (conn-writer-state conn) :closes-out)
+      t)))
+
+(defun conn-writer-exited (conn)
+  "Called by the writer thread as it ends."
+  (with-mutex ((conn-lock conn))
+    (when (eq (conn-writer-state conn) :closes-out)
+      (close-fd-stream (conn-out conn) (conn-out-fd conn)))
+    (setf (conn-writer-state conn) :exited)))
 
 ;;; Engine
 
@@ -81,9 +108,15 @@ one of them failed."
    (peer-minor :initform 1 :accessor engine-peer-minor)
    (state :initform :handshake :accessor engine-state)
    (stopping :initform nil :accessor engine-stopping)
-   (control :initform '() :accessor engine-control)
+   ;; Outbound control frames: a FIFO of (head . last-cons), plus at most one
+   ;; PONG (a newer PING's replaces an unsent one, as in libzmq).
+   (control :initform (cons nil nil) :reader engine-control)
+   (pong :initform nil :accessor engine-pong)
    (last-recv :initform (now-ms) :accessor engine-last-recv)
    (last-ping :initform (now-ms) :accessor engine-last-ping)
+   ;; When the oldest PING still awaiting an answer went out, or NIL.  The writer
+   ;; sets it (before sending); the reader clears it on any inbound data.
+   (ping-sent :initform nil :accessor engine-ping-sent)
    (remote-ttl :initform nil :accessor engine-remote-ttl)
    (writer :initform nil :accessor engine-writer)
    (attached :initform nil :accessor engine-attached)))
@@ -119,12 +152,18 @@ one of them failed."
       (error 'handshake-error :message (format nil "~A socket takes no further peer now" (socket-type s))))
     (write-sequence (make-greeting (mechanism-name m) (mechanism-as-server-p m)) out)
     (finish-output out)
-    (multiple-value-bind (major minor mechanism) (parse-greeting (funcall reader +greeting-size+))
+    (multiple-value-bind (major minor mechanism as-server) (parse-greeting (funcall reader +greeting-size+))
       (declare (ignore major))
       (setf (engine-peer-minor e) minor)
       (unless (string= mechanism (mechanism-name m))
         (error 'handshake-error :message (format nil "Security mechanism mismatch: we use ~A, peer uses ~A"
-                                                 (mechanism-name m) mechanism))))
+                                                 (mechanism-name m) mechanism)))
+      ;; RFC 24/26: two servers can't talk; fail now rather than wait out
+      ;; :handshake-ivl.  libzmq never sets the as-server bit (and ignores it),
+      ;; so a clear bit proves nothing and only a second server is rejected;
+      ;; NULL has no roles.
+      (when (and as-server (mechanism-as-server-p m))
+        (error 'handshake-error :message (format nil "~A peer is a server too" mechanism))))
     (handler-bind ((handshake-error
                      (lambda (c)
                        (when (handshake-error-reply c)
@@ -136,7 +175,7 @@ one of them failed."
       (finish-output out)
       (loop
         (multiple-value-bind (body more command)
-            (read-frame reader :max-size +handshake-max-frame+)
+            (read-frame reader :max-size +handshake-max-frame+ :trust-max-size nil)
           (declare (ignore more))
           (unless command
             (error 'handshake-error :message "Data frame received during handshake"))
@@ -204,10 +243,37 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
     (when (engine-stopping e)
       (error 'protocol-error :message "Engine stopping"))))
 
+(defconstant +ping-max-context+ 16
+  "RFC 37: a PING's context is at most 16 octets; a PONG echoes no more.")
+
 (defun engine-queue-control (e body)
+  "Queue a control frame for the writer (O(1))."
   (with-signaler-locked ((engine-sig e))
-    (setf (engine-control e) (append (engine-control e) (list body)))
+    (let ((q (engine-control e))
+          (cell (list body)))
+      (if (car q)
+          (setf (cddr q) cell)
+          (setf (car q) cell))
+      (setf (cdr q) cell))
     (notify (engine-sig e))))
+
+(defun engine-pop-control (e)
+  "The next queued control frame, or NIL.  Call with the engine's signaler locked."
+  (or (shiftf (engine-pong e) nil)
+      (let ((q (engine-control e)))
+        (when (car q)
+          (prog1 (pop (car q))
+            (unless (car q) (setf (cdr q) nil)))))))
+
+(defun engine-control-pending-p (e)
+  (or (engine-pong e) (car (engine-control e))))
+
+(defun engine-queue-pong (e context)
+  "Answer a PING with CONTEXT (at most +PING-MAX-CONTEXT+ octets).  However fast PINGs arrive, at most one PONG waits to be sent."
+  (let ((pong (make-command "PONG" context)))
+    (with-signaler-locked ((engine-sig e))
+      (setf (engine-pong e) pong)
+      (notify (engine-sig e)))))
 
 (defun engine-handle-command (e body)
   (multiple-value-bind (name data) (parse-command body)
@@ -215,7 +281,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
            (when (>= (length data) 2)
              (let ((ttl (logior (ash (aref data 0) 8) (aref data 1))))
                (setf (engine-remote-ttl e) (and (plusp ttl) (* ttl 100))))
-             (engine-queue-control e (make-command "PONG" (sub-octets data 2)))))
+             (engine-queue-pong e (sub-octets data 2 (min (length data) (+ 2 +ping-max-context+))))))
           ((string= name "PONG") nil)
           ;; Subscriptions mean something only to a publisher; other sockets
           ;; ignore them rather than hand them up as data.
@@ -226,8 +292,13 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
            (error 'protocol-error :message "Peer sent ERROR"))
           (t nil))))
 
+(defun engine-note-recv (e)
+  "Called by the reader as inbound data arrives: the peer is alive."
+  (setf (engine-last-recv e) (now-ms)
+        (engine-ping-sent e) nil))
+
 (defun engine-read-loop (e)
-  (let* ((reader (stream-reader (conn-in (engine-conn e))))
+  (let* ((reader (stream-reader (conn-in (engine-conn e)) (lambda () (engine-note-recv e))))
          (m (engine-mechanism e))
          (max (effective-maxmsgsize (engine-socket e)))
          (frame-limit (and max (+ max 64)))
@@ -235,7 +306,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
          (total 0))
     (loop
       (multiple-value-bind (body more command) (read-frame reader :max-size frame-limit)
-        (setf (engine-last-recv e) (now-ms))
+        (engine-note-recv e)
         (multiple-value-setq (body more command) (mechanism-decode m body more command))
         (if command
             (engine-handle-command e body)
@@ -259,15 +330,32 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
     (and ivl (plusp ivl) (>= (engine-peer-minor e) 1) (not (engine-raw-p e)) ivl)))
 
 (defun engine-heartbeat-timeout (e)
-  (or (engine-opt e :heartbeat-timeout) (engine-heartbeat-ivl e)))
+  "The :heartbeat-timeout, or (when unset or not positive, as libzmq's default -1)
+the heartbeat interval."
+  (let ((timeout (engine-opt e :heartbeat-timeout)))
+    (if (and (integerp timeout) (plusp timeout))
+        timeout
+        (engine-heartbeat-ivl e))))
+
+(defun engine-handshake-deadline (e)
+  "When the handshake must be done by, or NIL: :handshake-ivl 0 (or less) disables
+the limit, as in libzmq."
+  (let ((ivl (engine-opt e :handshake-ivl)))
+    (and (integerp ivl) (plusp ivl) (deadline-after ivl))))
 
 (defun engine-timer-deadline (e)
+  "When ENGINE-CHECK-TIMERS next has something to do (absolute ms), or NIL.  Once
+it has passed, the check acts on it, so the writer never spins on a stale deadline."
   (let ((ivl (engine-heartbeat-ivl e))
         (ttl (engine-remote-ttl e))
+        (sent (engine-ping-sent e))
         (deadlines '()))
     (when ivl
       (push (+ (engine-last-ping e) ivl) deadlines)
-      (push (+ (engine-last-recv e) (engine-heartbeat-timeout e)) deadlines))
+      ;; As in libzmq, the timeout runs from the PING, not from the last data:
+      ;; a connection is dead when a PING goes unanswered (by anything) for that long.
+      (when sent
+        (push (+ sent (engine-heartbeat-timeout e)) deadlines)))
     (when ttl
       (push (+ (engine-last-recv e) ttl) deadlines))
     (and deadlines (reduce #'min deadlines))))
@@ -311,18 +399,23 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
       (let ((n (ignore-errors (raw-receive raw buf))))
         (when (or (null n) (zerop n))
           (return))
-        (setf (engine-last-recv e) (now-ms))
+        (engine-note-recv e)
         (engine-deliver e (list (subseq buf 0 n)))))))
 
 (defun engine-check-timers (e)
   (let ((now (now-ms))
         (ivl (engine-heartbeat-ivl e))
-        (ttl (engine-remote-ttl e)))
-    (when (and ivl (> (- now (engine-last-recv e)) (engine-heartbeat-timeout e)))
+        (ttl (engine-remote-ttl e))
+        (sent (engine-ping-sent e)))
+    (when (and ivl sent (>= now (+ sent (engine-heartbeat-timeout e))))
       (error 'protocol-error :message "Heartbeat timeout"))
-    (when (and ttl (> (- now (engine-last-recv e)) ttl))
+    (when (and ttl (>= now (+ (engine-last-recv e) ttl)))
       (error 'protocol-error :message "Peer heartbeat TTL expired"))
     (when (and ivl (>= now (+ (engine-last-ping e) ivl)))
+      ;; Start the timeout before the PING goes out, so an answer can't beat it;
+      ;; an older unanswered PING keeps its earlier start.
+      (unless (engine-ping-sent e)
+        (setf (engine-ping-sent e) now))
       (let ((ttl-ds (min #xFFFF (floor (or (engine-opt e :heartbeat-ttl) 0) 100))))
         (engine-write-frame e (make-command "PING" (put-u16be (make-octets 2) 0 ttl-ds)) nil t)
         (finish-output (conn-out (engine-conn e)))
@@ -334,7 +427,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
         ;; handing its routing id over to a newer connection): close it.  A
         ;; session's pipe outlives its connections and is handled by the session.
         ((and (null (engine-session e)) (pipe-terminated (engine-pipe e))) :stop)
-        ((engine-control e) (list :command (pop (engine-control e))))
+        ((engine-control-pending-p e) (list :command (engine-pop-control e)))
         (t (let ((pipe (engine-pipe e)))
              ;; Count before popping so a lingering CLOSE never sees an empty
              ;; queue with nothing in flight while a message is in our hands.
@@ -350,7 +443,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
     ;; Phase 1: handshake watchdog.
     (let ((ok (with-signaler-locked (sig)
                 (signaler-wait sig (lambda () (or (engine-stopping e) (eq (engine-state e) :active)))
-                               (deadline-after (engine-opt e :handshake-ivl))))))
+                               (engine-handshake-deadline e)))))
       (unless ok
         (error 'protocol-error :message "Handshake timeout"))
       (when (engine-stopping e)
@@ -366,7 +459,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
                (engine-write-frame e (second work) nil t))
               (t (engine-write-message e (second work))))
         (when (or (null work)
-                  (and (null (engine-control e)) (mqueue-empty-p (pipe-out (engine-pipe e)))))
+                  (and (not (engine-control-pending-p e)) (mqueue-empty-p (pipe-out (engine-pipe e)))))
           (finish-output out)
           (let ((pipe (engine-pipe e)))
             (unless (zerop (pipe-in-flight pipe))
@@ -381,38 +474,50 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
                        (lambda ()
                          (unwind-protect
                               (handler-case (engine-writer-loop e)
-                                (error (c) (debug-log "writer: ~A" c)))
-                           (engine-stop e))))))
+                                (error (c) (debug-log "writer: ~A" c))
+                                ;; See ENGINE-RUN.
+                                (storage-condition (c) (debug-log "writer: ~A" c)))
+                           (engine-stop e)
+                           (conn-writer-exited (engine-conn e)))))))
 
 (defun engine-run (e)
   "Run the connection on the calling thread until it ends.  Returns T if the handshake completed."
   (let ((ctx (socket-context (engine-socket e))))
-    (engine-start-writer e ctx)
     (unwind-protect
          (handler-case
-             (if (engine-raw-p e)
-                 (progn
-                   (engine-attach e)
-                   (engine-raw-notify e)
-                   (engine-raw-read-loop e))
-                 (progn
-                   (handler-case (engine-handshake e)
-                     (error (c)
-                       (engine-event e (typecase c
-                                         (handshake-error (if (handshake-error-auth c)
-                                                              :handshake-failed-auth
-                                                              :handshake-failed-protocol))
-                                         (protocol-error :handshake-failed-protocol)
-                                         (t :handshake-failed-no-detail)))
-                       (error c)))
-                   (engine-attach e)
-                   (engine-event e :handshake-succeeded)
-                   (engine-read-loop e)))
+             (progn
+               ;; Inside the cleanup's reach: if the thread can't be made, the
+               ;; connection's fds are still closed.
+               (engine-start-writer e ctx)
+               (if (engine-raw-p e)
+                   (progn
+                     (engine-attach e)
+                     (engine-raw-notify e)
+                     (engine-raw-read-loop e))
+                   (progn
+                     (handler-case (engine-handshake e)
+                       (error (c)
+                         (engine-event e (typecase c
+                                           (handshake-error (if (handshake-error-auth c)
+                                                                :handshake-failed-auth
+                                                                :handshake-failed-protocol))
+                                           (protocol-error :handshake-failed-protocol)
+                                           (t :handshake-failed-no-detail)))
+                         (error c)))
+                     (engine-attach e)
+                     (engine-event e :handshake-succeeded)
+                     (engine-read-loop e))))
            (end-of-file () nil)
-           (error (c) (debug-log "reader: ~A" c)))
+           (error (c) (debug-log "reader: ~A" c))
+           ;; Out of memory (not an ERROR): take this connection down, which
+           ;; drops what it holds, rather than leave the thread to the debugger.
+           ;; Only here, at the top of the engine's own threads, is that safe to do.
+           (storage-condition (c) (debug-log "reader: ~A" c)))
       (engine-stop e)
-      (when (engine-writer e)
-        (join-thread-within (engine-writer e) 5))
+      (let ((writer (engine-writer e)))
+        (when (and writer (not (join-thread-within writer 5)))
+          (debug-log "writer did not stop; it will close its fd itself")
+          (conn-leave-out-to-writer (engine-conn e))))
       (let ((errno (conn-close (engine-conn e))))
         (when errno
           (engine-event e :close-failed errno)))

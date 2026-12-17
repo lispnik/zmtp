@@ -51,6 +51,7 @@
                              (:file "options-transport2")
                              (:file "robustness")
                              (:file "os-robustness")
+                             (:file "engine-robustness")
                              (:file "security"))))
   :perform (test-op (o c)
              (unless (uiop:symbol-call :fiveam :run! :zmtp)

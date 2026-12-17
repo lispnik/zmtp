@@ -1,7 +1,8 @@
 ;;;; wire.lisp -- ZMTP 3.x greeting, frames, commands and metadata (RFC 23/37)
 ;;;;
 ;;;; Pure functions over octet vectors.  Reading is expressed against a
-;;;; "reader": a function of one argument N that returns exactly N octets or
+;;;; "reader": a function of (N &optional INTO START) that returns exactly N
+;;;; fresh octets, or with INTO fills INTO[START, START+N) and returns INTO, or
 ;;;; signals END-OF-FILE.  The engine wraps a socket stream in one; tests wrap
 ;;;; in-memory vectors.
 
@@ -14,22 +15,36 @@
 
 ;;; Readers
 
-(defun stream-reader (stream)
-  (lambda (n)
-    (let* ((v (make-octets n))
-           (got (read-sequence v stream)))
-      (when (< got n)
-        (error 'end-of-file :stream stream))
+(defconstant +read-step+ (* 64 1024))
+
+(defun stream-reader (stream &optional on-data)
+  "A reader over STREAM.  If ON-DATA is given, a read of more than +READ-STEP+
+octets is done in steps of that size, calling ON-DATA (no arguments) after each,
+so a caller can tell a slowly arriving large frame from a dead peer."
+  (lambda (n &optional into (start 0))
+    (let* ((v (or into (make-octets n)))
+           (end (+ start n)))
+      (flet ((fill-to (stop)
+               (when (< (read-sequence v stream :start start :end stop) stop)
+                 (error 'end-of-file :stream stream))
+               (setf start stop)))
+        (if (and on-data (> n +read-step+))
+            (loop while (< start end)
+                  do (fill-to (min end (+ start +read-step+)))
+                     (funcall on-data))
+            (fill-to end)))
       v)))
 
 (defun vector-reader (vector)
   "Reader over an in-memory vector (used by tests)."
   (let ((pos 0)
         (vector (to-octets vector)))
-    (lambda (n)
+    (lambda (n &optional into (start 0))
       (when (> (+ pos n) (length vector))
         (error 'end-of-file :stream nil))
-      (prog1 (sub-octets vector pos (+ pos n))
+      (prog1 (if into
+                 (replace into vector :start1 start :end1 (+ start n) :start2 pos)
+                 (sub-octets vector pos (+ pos n)))
         (incf pos n)))))
 
 ;;; Greeting
@@ -77,8 +92,9 @@
   (write-sequence (frame-header (length body) more command) stream)
   (write-sequence body stream))
 
-(defun read-frame (reader &key (max-size nil))
-  "Read one frame.  Returns (values body more-p command-p)."
+(defun read-frame (reader &key (max-size nil) (trust-max-size t))
+  "Read one frame.  Returns (values body more-p command-p).  Unless TRUST-MAX-SIZE
+is false, a frame within MAX-SIZE is allocated whole before its body arrives."
   (let* ((flags (aref (funcall reader 1) 0))
          (size (if (logtest flags +flag-long+)
                    (u64be (funcall reader 8) 0)
@@ -93,27 +109,35 @@
       (error 'protocol-error :message "Frame too large"))
     ;; Within an explicit MAX-SIZE (:maxmsgsize), the peer may make us allocate the
     ;; declared size, so read it in one piece without joining chunks.
-    (values (if (and max-size (<= size max-size))
+    (values (if (and max-size trust-max-size (<= size max-size))
                 (if (zerop size) (make-octets 0) (funcall reader size))
                 (read-frame-body reader size))
             (logtest flags +flag-more+)
             (logtest flags +flag-command+))))
 
-(defconstant +frame-chunk-size+ (* 1024 1024))
+(defconstant +frame-initial-buffer+ (* 64 1024)
+  "Octets allocated for a frame before any of its body has arrived.")
+(defconstant +frame-growth+ 4)
 
 (defun read-frame-body (reader size)
-  "Read SIZE octets.  A large frame is read in chunks and only then assembled, so
-memory grows with the data that actually arrives, not with the size a peer
-declares: a header claiming a terabyte costs nothing until the bytes come.  (The
-assembly is one extra copy; READ-FRAME skips it for frames within :maxmsgsize.)"
-  (if (<= size +frame-chunk-size+)
-      (if (zerop size) (make-octets 0) (funcall reader size))
-      (let ((chunks (loop for pos from 0 below size by +frame-chunk-size+
-                          collect (funcall reader (min +frame-chunk-size+ (- size pos))))))
-        (let ((body (make-octets size)) (pos 0))
-          (dolist (chunk chunks body)
-            (replace body chunk :start1 pos)
-            (incf pos (length chunk)))))))
+  "Read SIZE octets.  A large frame goes into a buffer of +FRAME-INITIAL-BUFFER+
+octets that grows fourfold (up to SIZE) each time it fills, so memory grows with
+the data that actually arrives, not with the size a peer declares: a header
+claiming a terabyte costs 64 KiB until the bytes come, and never more than four
+times what has arrived.  (Growing copies under a third of the frame; READ-FRAME
+skips it for frames within :maxmsgsize.)"
+  (cond ((zerop size) (make-octets 0))
+        ((<= size +frame-initial-buffer+) (funcall reader size))
+        (t (let ((body (make-octets +frame-initial-buffer+))
+                 (pos 0))
+             (loop
+               (funcall reader (- (length body) pos) body pos)
+               (setf pos (length body))
+               (when (= pos size)
+                 (return body))
+               (let ((bigger (make-octets (min size (* +frame-growth+ pos)))))
+                 (replace bigger body)
+                 (setf body bigger)))))))
 
 ;;; Commands
 
