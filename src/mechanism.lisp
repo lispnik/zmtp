@@ -406,23 +406,32 @@ without a domain, as in libzmq."
                  (values (list (make-command "READY" ready-short ready-box)) t)))))))
       (:done (handshake-fail "Unexpected command after CURVE handshake")))))
 
-(defun curve-message-prefixes (m)
-  "Returns (values encode-prefix decode-prefix)."
-  (if (typep m 'curve-server)
-      (values "CurveZMQMESSAGES" "CurveZMQMESSAGEC")
-      (values "CurveZMQMESSAGEC" "CurveZMQMESSAGES")))
-
 (defparameter +message-command-name+ (ascii-octets "MESSAGE"))
+(defparameter +message-nonce-prefix-c+ (ascii-octets "CurveZMQMESSAGEC"))
+(defparameter +message-nonce-prefix-s+ (ascii-octets "CurveZMQMESSAGES"))
+
+(defun message-nonce (m decode short start)
+  "The 24-octet MESSAGE nonce: our direction's prefix (the peer's when DECODE), then
+the 8-octet short nonce at SHORT[START]."
+  (let ((n (make-octets 24)))
+    (replace n (if (eq (not decode) (typep m 'curve-server))
+                   +message-nonce-prefix-s+
+                   +message-nonce-prefix-c+))
+    (replace n short :start1 16 :start2 start :end2 (+ start 8))))
 
 (defmethod mechanism-encode ((m curve-mechanism) body more command)
+  ;; Build the MESSAGE command in one vector: name, short nonce, tag, then the
+  ;; flags octet and BODY, sealed in place.
   (let* ((short (next-short-nonce m))
-         (plain (make-octets (1+ (length body)))))
-    (setf (aref plain 0) (logior (if more 1 0) (if command 2 0)))
-    (replace plain body :start1 1)
-    (values (make-command "MESSAGE" short
-                          (secretbox plain (nonce (curve-message-prefixes m) short)
-                                     (slot-value m 'precom)))
-            nil nil)))
+         (n (length body))
+         (wire (make-octets (+ 33 n))))
+    (setf (aref wire 0) 7)
+    (replace wire +message-command-name+ :start1 1)
+    (replace wire short :start1 8)
+    (setf (aref wire 32) (logior (if more 1 0) (if command 2 0)))
+    (replace wire body :start1 33)
+    (secretbox-into wire 32 (+ 33 n) (message-nonce m nil short 0) (slot-value m 'precom))
+    (values wire nil nil)))
 
 (defmethod mechanism-decode ((m curve-mechanism) body more command)
   (declare (ignore more command))
@@ -432,16 +441,17 @@ without a domain, as in libzmq."
     (let ((n (u64be body 8)))
       (unless (> n peer-nonce)
         (error 'protocol-error :message "CURVE nonce replay or reordering"))
-      (let ((plain (secretbox-open (sub-octets body 16)
-                                   (nonce (nth-value 1 (curve-message-prefixes m)) (sub-octets body 8 16))
-                                   precom)))
+      ;; Authenticate the ciphertext where it lies, then decrypt the body straight
+      ;; into its own vector (the flags octet separately).
+      (multiple-value-bind (plain flags-octet)
+          (secretbox-open body (message-nonce m t body 8) precom :start 16 :skip 1)
         (unless plain
           (error 'protocol-error :message "CURVE MESSAGE failed authentication"))
         (setf peer-nonce n)
-        (let ((flags (aref plain 0)))
+        (let ((flags (aref flags-octet 0)))
           (unless (zerop (logand flags #xFC))
             (error 'protocol-error :message "Reserved CURVE message flags set"))
-          (values (sub-octets plain 1) (logtest flags 1) (logtest flags 2)))))))
+          (values plain (logtest flags 1) (logtest flags 2)))))))
 
 ;;; Construction from socket options
 
