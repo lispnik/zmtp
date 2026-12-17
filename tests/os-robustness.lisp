@@ -1,6 +1,6 @@
 ;;;; tests/os-robustness.lisp -- the OS layer and transports under failure: GC while
 ;;;; blocked, fd exhaustion, failed connection setup, cancelled ipc connects,
-;;;; close-on-exec, dual-stack IPv6, awkward ipc paths
+;;;; slow host name lookups, close-on-exec, dual-stack IPv6, awkward ipc paths
 
 (in-package #:zmtp-tests)
 
@@ -269,6 +269,53 @@
       (mapc #'raw-close fillers)
       (raw-close listener)
       (zmtp::sys-unlink path))))
+
+;;; A host name lookup runs beside the connecting thread, so a slow one does not hold
+;;; up close.  The resolver is replaced by one that answers for a made-up name.
+
+(defmacro with-host-lookup ((fn) &body body)
+  "Run BODY with FN as the host name resolver, for every thread (session threads
+do not see dynamic bindings)."
+  (let ((old (gensym)))
+    `(let ((,old zmtp::*host-lookup*))
+       (setf zmtp::*host-lookup* ,fn)
+       (unwind-protect (progn ,@body)
+         (setf zmtp::*host-lookup* ,old)))))
+
+(test host-lookup-runs-on-a-helper-thread
+  (with-host-lookup ((lambda (host)
+                       (if (string= host "zmtp-test-host.invalid")
+                           (values (list (vector 127 0 0 1)) '())
+                           (zmtp::lookup-host host))))
+    (with-ctx ()
+      (let ((pull (sock :pull))
+            (push (sock :push)))
+        (let ((port (endpoint-port (bind pull "tcp://127.0.0.1:*"))))
+          (connect push (format nil "tcp://zmtp-test-host.invalid:~D" port))
+          (send push "via the stub")
+          (is (string= "via the stub" (recv-string pull))))))))
+
+(test slow-host-lookup-is-cancelled-by-close
+  (let ((started nil) (finished nil))
+    (with-host-lookup ((lambda (host)
+                         (declare (ignore host))
+                         (setf started t)
+                         (sleep 3)
+                         (setf finished t)
+                         (values (list (vector 127 0 0 1)) '())))
+      (let ((t0 nil))
+        (with-ctx ()
+          (let ((push (sock :push :linger 0)))
+            (connect push "tcp://zmtp-test-slow.invalid:5555")
+            (is (wait-until (lambda () started) :timeout 2000) "the lookup started")
+            (setf t0 (get-internal-real-time))
+            (close push)
+            (is (wait-until (lambda () (null (session-threads-alive *ctx*))) :timeout 1000)
+                "the connecting thread ended")))
+        ;; Context-term joined the session thread without waiting for the lookup.
+        (is (< (/ (- (get-internal-real-time) t0) internal-time-units-per-second) 1.5)
+            "close and context-term returned promptly")
+        (is (not finished) "the lookup was still running")))))
 
 ;;; A bind that fails after its socket is open closes it (and removes the ipc file).
 

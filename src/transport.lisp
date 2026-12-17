@@ -70,11 +70,33 @@
       (append v6-addresses v4-addresses)
       (append v4-addresses v6-addresses)))
 
-(defun resolve-addresses (host &optional ipv6)
+(defvar *host-lookup* 'lookup-host
+  "The function that looks up a host name: given the name, it returns (values
+ipv4-addresses ipv6-addresses), like LOOKUP-HOST.  Tests replace it.")
+
+(defun lookup-host-name (host stopped-p)
+  "Look HOST up with *HOST-LOOKUP*: (values ipv4-addresses ipv6-addresses), or NILs
+if the lookup fails.  With STOPPED-P, the lookup runs on a thread of its own, so a
+slow one ends (signalling SOCKET-CLOSED) as soon as STOPPED-P returns true."
+  (let ((lookup *host-lookup*))
+    (handler-case
+        (if stopped-p
+            (multiple-value-bind (results done)
+                (call-until-stopped (lambda () (funcall lookup host)) stopped-p
+                                    :name "zmtp lookup")
+              (unless done
+                (error 'socket-closed :message "Connect cancelled"))
+              (values-list results))
+            (funcall lookup host))
+      (socket-closed (c) (error c))
+      (error () (values nil nil)))))
+
+(defun resolve-addresses (host &optional ipv6 stopped-p)
   "The addresses HOST stands for, in the order to try them, as a list of
 (address-vector . scope-id).  An address vector has 4 elements for IPv4 and 16 for
 IPv6.  IPV6 is the :ipv6 socket option: it makes the wildcard the IPv6 one and puts
-a name's IPv6 addresses first."
+a name's IPv6 addresses first.  With STOPPED-P, a name lookup gives up (signalling
+SOCKET-CLOSED) once STOPPED-P returns true."
   (multiple-value-bind (bare scope) (split-scope host)
     (let ((literal (or (parse-ipv4 bare) (parse-ipv6 bare))))
       (cond ((or (string= bare "*") (string= bare ""))
@@ -84,8 +106,7 @@ a name's IPv6 addresses first."
                (zerror 'invalid-argument "Only IPv6 addresses take a scope: ~S" host))
              (list (cons literal (if scope (scope-index scope) 0))))
             (t
-             (multiple-value-bind (v4 v6) (handler-case (lookup-host bare)
-                                            (error () (values nil nil)))
+             (multiple-value-bind (v4 v6) (lookup-host-name bare stopped-p)
                (or (mapcar (lambda (a) (cons a 0)) (order-addresses v4 v6 ipv6))
                    (zerror 'invalid-argument "Cannot resolve host ~S" host))))))))
 
@@ -240,7 +261,7 @@ the OS does).  Returns the connected RAW-SOCKET."
 (defun tcp-connect-host (s host port stopped-p)
   "TCP-CONNECT to HOST:PORT, trying each address of a host name in turn."
   (let ((last-error nil))
-    (dolist (candidate (resolve-addresses host (opt s :ipv6))
+    (dolist (candidate (resolve-addresses host (opt s :ipv6) stopped-p)
                        (error last-error))
       (handler-case
           (return (tcp-connect s (car candidate) (cdr candidate) port stopped-p))

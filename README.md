@@ -430,7 +430,10 @@ sys        the OS and threads: sockets, poll, pipes, errno via CFFI; fd streams;
   could not tell this implementation from Ironclad's bignum one. X25519 takes about 80 µs
   per operation, against Ironclad's 590 µs.
 - TCP connects run in non-blocking mode, so a pending connect gives up after
-  `:connect-timeout` and ends promptly when the socket closes. Closing a bound socket
+  `:connect-timeout` and ends promptly when the socket closes. A host name is looked up
+  on a short-lived thread of its own, which the connecting thread stops waiting for when
+  the socket closes (getaddrinfo cannot be interrupted, so that thread finishes the
+  lookup and its answer is dropped). Closing a bound socket
   interrupts its listener thread instead of waiting for it to poll.
 - Each connection runs a reader thread and a writer thread. The writer doubles as the
   handshake watchdog. On the connect side, a socket keeps its pipe for an endpoint across
@@ -470,7 +473,7 @@ sys        the OS and threads: sockets, poll, pipes, errno via CFFI; fd streams;
   subscriptions), PUB delivering once to overlapping subscriptions and forgetting departed
   peers, IPv6 loopback and wildcard binds, connecting to a host name over IPv6, falling
   back to a host name's second address, link-local addresses with a scope, connect
-  timeouts and closing during a pending connect, monitor events for the server and client
+  timeouts and closing during a pending connect or a slow host name lookup, monitor events for the server and client
   lifecycle, retries and authentication failures, `:immediate`, `:conflate`, and keepalive
   options reaching the kernel. Tests that need an IPv6 loopback or a link-local loopback
   address (macOS has `fe80::1%lo0`) skip themselves where there is none.
@@ -522,8 +525,6 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
   takes 45 to 70 ms instead of about 3 ms (X25519 does 16-bit limb arithmetic there),
   and CURVE encryption of large messages is slowest on CCL, where Ironclad's
   XSalsa20 and Poly1305 run several times slower than on SBCL or ECL.
-- Host name lookup blocks the connecting thread (not the caller of `connect`), and a
-  slow lookup is not cut short by closing the socket.
 - Socket calls need per-OS constants and struct layouts, which this library has for
   Linux, macOS and FreeBSD only. `:bindtodevice` and `:ipc-filter-pid` work on Linux and
   macOS only; elsewhere setting them signals `not-supported`. `:tcp-maxrt` takes effect

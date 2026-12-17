@@ -486,6 +486,32 @@ possibly empty, each address a vector of 4 or 16 octets."
         (cffi:foreign-funcall "freeaddrinfo" :pointer head :void))
       (values (nreverse v4) (nreverse v6)))))
 
+(defun call-until-stopped (fn stopped-p &key (name "zmtp helper") (interval 0.1))
+  "Call FN on a thread of its own, checking STOPPED-P every INTERVAL seconds while it
+runs.  Returns (values list-of-FN's-values T) when FN returns, signalling here any
+error FN signals; or (values NIL NIL) once STOPPED-P returns true.  In that case
+FN's thread is left to finish by itself, and what it returns is dropped.  The
+thread holds no descriptors of ours, so a call the OS cannot interrupt, such as
+getaddrinfo(3), costs nothing more than the thread while it lasts."
+  (let ((lock (make-mutex "zmtp helper"))
+        (cv (bt2:make-condition-variable))
+        (outcome nil))                  ; (:values . list) or (:error . condition)
+    (spawn name (lambda ()
+                  (let ((o (handler-case (cons :values (multiple-value-list (funcall fn)))
+                             (serious-condition (c) (cons :error c)))))
+                    (with-mutex (lock)
+                      (setf outcome o)
+                      (bt2:condition-notify cv)))))
+    (let ((o (with-mutex (lock)
+               (loop
+                 (when outcome (return outcome))
+                 (when (funcall stopped-p) (return nil))
+                 (bt2:condition-wait cv lock :timeout interval)
+                 (ensure-lock-held lock)))))
+      (cond ((null o) (values nil nil))
+            ((eq (car o) :error) (error (cdr o)))
+            (t (values (cdr o) t))))))
+
 (defun interface-index (name)
   "if_nametoindex(3): the index of the network interface NAME, or 0."
   (cffi:foreign-funcall "if_nametoindex" :string name :unsigned-int))
