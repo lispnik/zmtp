@@ -145,8 +145,11 @@
 
 (defun fuzz-e2e (n rs)
   ;; Reused, never-cleared scratch: exercises the entry zeroing and the exit wipe.
-  (let ((z (make-octets 32)) (fes (loop repeat 9 collect (make-fe))))
+  (let ((z (make-octets 32)) (fes (loop repeat 9 collect (make-fe)))
+        (z16 (make-octets 32)) (gfs (append (loop repeat 10 collect (zmtp::make-gf))
+                                            (list (zmtp::make-gf 31)))))
     (dolist (f fes) (fill f (1- (ash 1 52)))) (fill z 255)
+    (dolist (g gfs) (fill g most-positive-fixnum)) (fill z16 255)
     (dotimes (k n)
       (let* ((sk (rand-bytes rs)) (u (rand-bytes rs))
              (want (ref-x25519 sk u))
@@ -161,12 +164,17 @@
         (apply #'%x25519 sk u out z fes)
         (check (equalp out want) "%x25519 reused scratch sk=~A u=~A" sk u)
         (check (and (every #'zerop z) (every (lambda (f) (every #'zerop f)) fes)) "not wiped")
+        (apply #'zmtp::%x25519-16 sk u out z16 gfs)
+        (check (equalp out want) "%x25519-16 reused scratch sk=~A u=~A" sk u)
+        (check (and (every #'zerop z16) (every (lambda (g) (every #'zerop g)) gfs)) "16 not wiped")
         (when (zerop (mod k 8))
           (check (equalp got (zmtp-tests::ironclad-x25519 sk u)) "ironclad sk=~A u=~A" sk u))
         ;; refill scratch with junk sometimes
         (when (zerop (random 3 rs))
           (dolist (f fes) (dotimes (i 5) (setf (aref f i) (random (ash 1 64) rs))))
-          (dotimes (i 32) (setf (aref z i) (random 256 rs))))))))
+          (dotimes (i 32) (setf (aref z i) (random 256 rs)))
+          (dolist (g gfs) (dotimes (i (length g)) (setf (aref g i) (- (random (ash 1 60) rs) (ash 1 59)))))
+          (dotimes (i 32) (setf (aref z16 i) (random 256 rs))))))))
 
 (defun run-fuzz (&key (threads 8)
                    (field #+sbcl 200000 #+ccl 20000 #-(or sbcl ccl) 5000)

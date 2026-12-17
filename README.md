@@ -423,13 +423,22 @@ sys        the OS and threads: sockets, poll, pipes, errno via CFFI; fd streams;
   same ladder in TweetNaCl's representation, 16 limbs of 16 bits, where every
   intermediate value stays a fixnum. Everything else in the 51-bit version is 64-bit modular
   arithmetic, with carries computed by bit operations rather than comparisons, so no
-  bignum arithmetic (whose time depends on operand size) is involved. The tests check the
-  compiled code for this:
-  - it calls only its own helpers (so the high multiply is inline);
-  - it allocates nothing, since its callers supply all scratch space, so no bignum can be
-    made even inline;
+  bignum arithmetic (whose time depends on operand size) is involved. In the 16-bit
+  version every intermediate value has a declared range small enough for CCL and ECL,
+  not only SBCL, to compile its arithmetic inline; its limbs are kept in simple vectors
+  outside SBCL, since CCL and ECL check the range of each element they read from a
+  fixnum-specialized array (a branch on the value, and a bignum if it fails); and its
+  helpers are all inline, so its ladder is one function. The tests check the compiled
+  code for this:
+  - the 51-bit ladder calls only its own helpers (so the high multiply is inline), and
+    the 16-bit ladder calls nothing at all. This is read from the disassembly on SBCL
+    and CCL, and on ECL from the C that ECL generates, where generic arithmetic, bignums
+    and Lisp calls are all calls into ECL's runtime;
+  - neither allocates, since their callers supply all scratch space, so no bignum can
+    be made even inline. This is read from the disassembly on SBCL and CCL, and measured
+    with the Lisp's allocation counter over runs of the ladder on SBCL, CCL and ECL;
   - on arm64, every conditional branch follows a compare of a loop counter with a
-    constant.
+    constant: in both versions on SBCL, and in the 16-bit version on CCL.
 
   A timing comparison between very different scalars was tried and dropped, since it
   could not tell this implementation from Ironclad's bignum one. X25519 takes about 80 µs
@@ -528,7 +537,7 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
   Windows is not supported: the library uses POSIX sockets, `poll` and pipes.
 - The benchmark figures above are SBCL's. On CCL and ECL, as measured on the same
   machine, messages over TCP run at roughly a quarter of SBCL's rate, a CURVE connect
-  takes 45 to 70 ms instead of about 3 ms (X25519 does 16-bit limb arithmetic there),
+  takes about 20 ms instead of about 3 ms (X25519 does 16-bit limb arithmetic there),
   and CURVE encryption of large messages is slowest on CCL, where Ironclad's
   XSalsa20 and Poly1305 run several times slower than on SBCL or ECL.
 - Socket calls need per-OS constants and struct layouts, which this library has for
@@ -539,11 +548,12 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
 - Not implemented: draft socket types (CLIENT/SERVER, RADIO/DISH, …).
 - `:bind-failed` is not emitted for `inproc://`, as in libzmq.
 - Constant-time X25519 is shown, not guaranteed: Common Lisp gives no such guarantee, and
-  the checks above are of SBCL's compiled code on the machines tested. The branch check
-  runs on arm64 only; the call and allocation checks run everywhere. The checks
-  cover SBCL's 51-bit version only. The 16-bit version used on CCL and ECL is written
-  the same way (fixed ladder, masked swaps, no bignums, no secret-dependent branches or
-  indexes), but its compiled code has not been checked.
+  the checks above are of the compiled code on the machines tested. Both versions are
+  checked on SBCL, and the 16-bit version on CCL and ECL, which use it. The call and
+  allocation checks run on every machine; the branch checks read arm64 code and run on
+  arm64 only, so on x86-64 no Lisp's branches are checked. On ECL the check reads the C
+  that ECL generates, not the machine code that the C compiler makes from it, and
+  nothing checks ECL's branches.
 
 ## License
 
