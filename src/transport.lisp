@@ -693,9 +693,17 @@ ENDPOINT names the transport, and for tcp the address family must match FD's."
                                                 (cons (wakeup-read-fd wakeup) +pollin+))
                                           5000)))
                     (when (and (plusp (first revents)) (not (listener-stopping l)))
-                      (let ((new (ignore-errors (raw-accept raw))))
-                        (cond ((null new)
-                               (socket-event s :accept-failed 0 (endpoint-name l)))
+                      (multiple-value-bind (new errno)
+                          (handler-case (raw-accept raw)
+                            (error (c) (values nil (or (os-error-errno c) 0))))
+                        (cond ((and (null new) (null errno))) ; gone before we got to it
+                              ((null new)
+                               (socket-event s :accept-failed errno (endpoint-name l))
+                               ;; Out of descriptors or memory: the connection stays
+                               ;; queued and the socket readable, so polling again at
+                               ;; once would spin.  Wait a little (a stop still wakes us).
+                               (when (resource-shortage-errno-p errno)
+                                 (os-poll (list (cons (wakeup-read-fd wakeup) +pollin+)) 100)))
                               ((listener-stopping l)
                                (raw-close new))
                               (t (listener-start-engine l ctx new)))))))

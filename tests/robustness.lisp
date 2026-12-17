@@ -113,3 +113,82 @@
                (is (wait-until (lambda () (not (file-exists-p path))) :timeout 2000)
                    "unbind removed the ipc file"))))
       (zmtp::sys-unlink path))))
+
+;;; Running out of file descriptors, for real: the soft RLIMIT_NOFILE is lowered to
+;;; just above the descriptors in use, and what is left is taken up with dups.
+
+(defconstant +rlimit-nofile+ #+linux 7 #-linux 8)
+
+(defun fd-soft-limit ()
+  (cffi:with-foreign-object (r :uint64 2)
+    (assert (zerop (cffi:foreign-funcall "getrlimit" :int +rlimit-nofile+ :pointer r :int)))
+    (cffi:mem-aref r :uint64 0)))
+
+(defun set-fd-soft-limit (n)
+  (cffi:with-foreign-object (r :uint64 2)
+    (assert (zerop (cffi:foreign-funcall "getrlimit" :int +rlimit-nofile+ :pointer r :int)))
+    (setf (cffi:mem-aref r :uint64 0) n)
+    (zerop (cffi:foreign-funcall "setrlimit" :int +rlimit-nofile+ :pointer r :int))))
+
+(defun call-with-fds-exhausted (spare fn)
+  "Call FN while this process can open only SPARE more descriptors."
+  (multiple-value-bind (r w) (zmtp::sys-pipe)
+    (let ((old (fd-soft-limit))
+          (dups '()))
+      (unwind-protect
+           (progn
+             (let ((probe (zmtp::sys-dup r)))
+               (zmtp::sys-close probe)
+               (set-fd-soft-limit (+ probe 32)))
+             (loop repeat 10000
+                   do (let ((fd (cffi:foreign-funcall "dup" :int r :int)))
+                        (if (minusp fd) (return) (push fd dups))))
+             (loop repeat spare while dups do (zmtp::sys-close (pop dups)))
+             (funcall fn))
+        (mapc #'zmtp::sys-close dups)
+        (set-fd-soft-limit old)
+        (zmtp::sys-close r)
+        (zmtp::sys-close w)))))
+
+(defmacro with-fds-exhausted ((&key (spare 0)) &body body)
+  `(call-with-fds-exhausted ,spare (lambda () ,@body)))
+
+(defun collect-events (mon ms)
+  "Every event arriving on MON within MS milliseconds, as (event value endpoint) lists."
+  (let ((deadline (+ (zmtp::now-ms) ms)) (events '()))
+    (loop while (< (zmtp::now-ms) deadline)
+          do (let ((e (handler-case (multiple-value-list (zmtp:recv-event mon :dontwait t))
+                        (zmtp:again () nil))))
+               (if e (push e events) (sleep 0.01))))
+    (nreverse events)))
+
+(test accept-failure-reports-errno-and-backs-off
+  (with-ctx ()
+    (let* ((pull (sock :pull))
+           (mon (monitored pull))
+           (ep (bind-fresh pull :tcp))
+           (client (tcp-socket)))
+      (events-until mon :listening)
+      (unwind-protect
+           (let ((failures '()))
+             (with-fds-exhausted ()
+               ;; The connection waits in the backlog: accept(2) has no descriptor for it.
+               (multiple-value-bind (done errno)
+                   (zmtp::raw-connect-blocking client (zmtp::make-sockaddr #(127 0 0 1)
+                                                                          (endpoint-port-number ep)))
+                 (is (and done (eql errno 0))))
+               (setf failures (remove :accept-failed (collect-events mon 500)
+                                      :key #'first :test-not #'eq)))
+             (is (plusp (length failures)))
+             (is (<= (length failures) 15) "~D accept failures in 0.5 s: no back-off"
+                 (length failures))
+             (is (every (lambda (e) (member (second e) (list zmtp::+emfile+ zmtp::+enfile+)))
+                        failures)
+                 "accept-failed carries the errno: ~S" (mapcar #'second failures))
+             ;; With descriptors to spare again, the listener still takes connections.
+             ;; (Linux kept the first one queued; macOS dropped it.)
+             (let ((push (sock :push)))
+               (connect push ep)
+               (send push "still listening")
+               (is (string= "still listening" (recv-string pull)))))
+        (raw-close client)))))

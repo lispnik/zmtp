@@ -129,6 +129,10 @@ releasing a lock this thread does not own."
 
 (defconstant +enoent+ 2)
 (defconstant +eintr+ 4)
+(defconstant +enomem+ 12)
+(defconstant +enfile+ 23)
+(defconstant +emfile+ 24)
+(defparameter +enobufs+ #+linux 105 #+(or darwin freebsd) 55 #-(or linux darwin freebsd) nil)
 (defconstant +einval+ 22)
 (defparameter +eagain+ #+linux 11 #+(or darwin freebsd) 35 #-(or linux darwin freebsd) nil)
 (defparameter +einprogress+ #+linux 115 #+(or darwin freebsd) 36 #-(or linux darwin freebsd) nil)
@@ -611,22 +615,33 @@ on in the background, so that case waits for it and reads its outcome."
                (if (eql err 0) (values t 0) (values nil (or err +eintr+))))))))
 
 (defun raw-accept (raw)
-  "accept(2) on the listening RAW.  Returns the new RAW-SOCKET, or NIL if there is no
-connection waiting (non-blocking) or accepting failed."
+  "accept(2) on the listening RAW.  Returns the new RAW-SOCKET; or NIL and NIL if
+there is no connection waiting (non-blocking); or NIL and the errno if accepting
+failed (EMFILE when out of descriptors, for instance)."
   (let ((fd (loop
               (let ((fd (cffi:foreign-funcall "accept" :int (raw-socket-fd raw)
                                               :pointer (cffi:null-pointer)
                                               :pointer (cffi:null-pointer) :int)))
-                (unless (and (minusp fd) (= (errno) +eintr+))
-                  (return fd))))))
-    (when (>= fd 0)
-      (close-on-failure (list fd)
-                        (lambda ()
-                          (prepare-socket-fd fd)
-                          ;; Accepted sockets inherit O_NONBLOCK on BSDs but not on
-                          ;; Linux; start blocking.
-                          (set-fd-nonblocking fd nil)))
-      (%make-raw-socket fd (raw-socket-family raw)))))
+                (if (>= fd 0)
+                    (return fd)
+                    (let ((e (errno)))
+                      (cond ((= e +eintr+))
+                            ((eql e +eagain+) (return-from raw-accept (values nil nil)))
+                            (t (return-from raw-accept (values nil e))))))))))
+    (handler-case
+        (close-on-failure (list fd)
+                          (lambda ()
+                            (prepare-socket-fd fd)
+                            ;; Accepted sockets inherit O_NONBLOCK on BSDs but not on
+                            ;; Linux; start blocking.
+                            (set-fd-nonblocking fd nil)))
+      (os-error (c) (return-from raw-accept (values nil (os-error-errno c)))))
+    (%make-raw-socket fd (raw-socket-family raw))))
+
+(defun resource-shortage-errno-p (errno)
+  "Whether ERRNO says the process or system ran out of descriptors or memory, which
+retrying at once will not cure."
+  (and errno (or (member errno (list +emfile+ +enfile+ +enomem+)) (eql errno +enobufs+)) t))
 
 (defun raw-local-address (raw)
   "(values address-vector port) RAW is bound to (TCP), or NIL."
