@@ -86,3 +86,30 @@
             (connect push (format nil "tcp://127.0.0.1:~D" (endpoint-port-number ep)))
             (send push "over v4")
             (is (string= "over v4" (recv-string pull))))))))
+
+;;; ipc paths are file names as is, not Lisp pathnames: * ? [ are ordinary characters.
+
+(defun file-exists-p (path)
+  (zerop (cffi:foreign-funcall "access" :string path :int 0 :int)))
+
+(test ipc-path-with-wildcard-characters
+  (let* ((path (format nil "/tmp/zmtp-t[~D]*?-~D.sock" (getpid) (incf *counter*)))
+         (ep (format nil "ipc://~A" path)))
+    (unwind-protect
+         (progn
+           ;; A stale file at the path, as an earlier run might leave.
+           (let ((raw (zmtp::make-raw-socket :local)))
+             (zmtp::raw-bind raw (zmtp::make-sockaddr-un path))
+             (raw-close raw))
+           (is (file-exists-p path))
+           (with-ctx ()
+             (let ((pull (sock :pull))
+                   (push (sock :push)))
+               (is (string= ep (bind pull ep)))
+               (connect push ep)
+               (send push "odd path")
+               (is (string= "odd path" (recv-string pull)))
+               (unbind pull ep)
+               (is (wait-until (lambda () (not (file-exists-p path))) :timeout 2000)
+                   "unbind removed the ipc file"))))
+      (zmtp::sys-unlink path))))

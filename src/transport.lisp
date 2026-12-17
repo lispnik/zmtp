@@ -612,8 +612,10 @@ both are 0, only when the proxy closes the connection)."
               (setf ipc-path (second address)
                     raw (make-raw-socket :local)
                     name endpoint)
-              (when (probe-file ipc-path)
-                (ignore-errors (delete-file ipc-path)))
+              ;; A file left behind by an earlier run would make bind fail.  The
+              ;; path is used as is, not as a Lisp pathname (where * ? [ are
+              ;; wildcards and relative names follow *default-pathname-defaults*).
+              (sys-unlink ipc-path)
               (apply-buffer-and-tos-options s raw)
               (handler-case (raw-bind raw (make-sockaddr-un ipc-path))
                 (os-error (c)
@@ -672,9 +674,9 @@ ENDPOINT names the transport, and for tcp the address family must match FD's."
   "Close L's socket (and remove its ipc file).  Returns NIL, or the errno of a failure."
   (let ((path (slot-value l 'ipc-path))
         (failed (raw-close (listener-raw l))))
-    (when (and path (probe-file path))
-      (handler-case (delete-file path)
-        (error () (setf failed (or failed (errno) 0)))))
+    (when path
+      (let ((errno (sys-unlink path)))
+        (when errno (setf failed (or failed errno)))))
     failed))
 
 (defun listener-accept-loop (l)

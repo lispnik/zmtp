@@ -127,12 +127,24 @@ releasing a lock this thread does not own."
 (defparameter +so-nosigpipe+ #+darwin #x1022 #+freebsd #x0800 #-(or darwin freebsd) nil
   "Keeps writes to a closed socket from raising SIGPIPE (Linux has no such option).")
 
+(defconstant +enoent+ 2)
 (defconstant +eintr+ 4)
 (defconstant +einval+ 22)
 (defparameter +eagain+ #+linux 11 #+(or darwin freebsd) 35 #-(or linux darwin freebsd) nil)
 (defparameter +einprogress+ #+linux 115 #+(or darwin freebsd) 36 #-(or linux darwin freebsd) nil)
 (defparameter +eaddrinuse+ #+linux 98 #+(or darwin freebsd) 48 #-(or linux darwin freebsd) nil)
 (defparameter +econnrefused+ #+linux 111 #+(or darwin freebsd) 61 #-(or linux darwin freebsd) nil)
+
+;;; Files
+
+(defun sys-unlink (path)
+  "unlink(2) the file named by the string PATH, taken as is (no pathname parsing;
+relative to the process's working directory).  Returns NIL if it is gone (or was
+never there), else the errno."
+  (if (zerop (cffi:foreign-funcall "unlink" :string path :int))
+      nil
+      (let ((e (errno)))
+        (if (= e +enoent+) nil e))))
 
 ;;; Plain file descriptors
 
