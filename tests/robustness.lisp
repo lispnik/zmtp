@@ -96,3 +96,29 @@
                       collect (let ((*random-state* (make-random-state state)))
                                 (slot-value (sock :router) 'zmtp::next-id)))))
       (is (< 1 (length (remove-duplicates ids)))))))
+
+;;; ROUTER_HANDOVER of a connect-side pipe
+
+(test router-handover-of-a-session-pipe-reconnects
+  (with-ctx ()
+    (let* ((ep-a (fresh-endpoint :ipc))
+           (a (sock :dealer :routing-id "X"))
+           (b (sock :dealer :routing-id "X"))
+           (ep-b (bind-fresh b :tcp))
+           (router (sock :router :router-handover t :reconnect-ivl 50)))
+      (bind a ep-a)
+      (connect router ep-a)
+      (send a "from-a")
+      (is (equalp (list (str "X") (str "from-a")) (recv-multipart router)))
+      ;; B takes the id over from A, whose connection was made by the ROUTER.
+      (connect router ep-b)
+      (send b "from-b")
+      (is (equalp (list (str "X") (str "from-b")) (recv-multipart router)))
+      ;; A goes away; a new peer at the same address must be reachable again.
+      (close a)
+      (let ((a2 (sock :dealer :routing-id "Y")))
+        (is (wait-until (lambda () (ignore-errors (bind a2 ep-a))) :timeout 3000))
+        (is (send-when-routable router "Y" "to-y" :timeout 5000) "the session reconnected")
+        (is (string= "to-y" (recv-string a2)))
+        (send a2 "from-y")
+        (is (equalp (list (str "Y") (str "from-y")) (recv-multipart router)))))))

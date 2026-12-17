@@ -113,7 +113,10 @@ queue just holds ITEM).  Returns T."
   (immediate nil)          ; ZMQ_IMMEDIATE: only writable while connected
   (match-mark 0 :type fixnum) ; PUB: last send that queued to this pipe, to queue once per send
   (endpoint nil)
-  (connect-routing-id nil)) ; ROUTER/STREAM: the id given by :connect-routing-id, kept across reconnects
+  (connect-routing-id nil)  ; ROUTER/STREAM: the id given by :connect-routing-id, kept across reconnects
+  ;; A session's pipe terminated by a ROUTER handover: the session's next
+  ;; connection gets it back, emptied, as libzmq gives it a fresh pipe.
+  (revivable nil))
 
 (defun pipe-writable-p (pipe)
   (and (not (pipe-terminated pipe))

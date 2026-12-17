@@ -506,9 +506,13 @@ libzmq, peers may declare ids starting with 0x00 too, so ids taken are skipped."
                (unless (opt s :router-handover)
                  (return-from xpipe-ready nil))
                ;; ROUTER_HANDOVER: the newcomer takes the id; the old connection
-               ;; gets a throwaway one and is closed.
+               ;; gets a throwaway one and is closed.  A connect-side (session)
+               ;; pipe outlives its connections, so, as libzmq gives the session a
+               ;; fresh pipe, its next connection gets this one back (REVIVE-PIPE).
                (setf (pipe-routing-id existing) (generate-routing-id s))
-               (%terminate-pipe s existing)))
+               (%terminate-pipe s existing)
+               (when (typep (pipe-owner existing) 'session)
+                 (setf (pipe-revivable existing) t))))
            (router-note-ready s pipe id))
           (t
            (router-note-ready s pipe (generate-routing-id s))))

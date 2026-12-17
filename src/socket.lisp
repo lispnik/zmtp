@@ -352,6 +352,8 @@ Returns a fresh copy, or signals INVALID-ARGUMENT."
 (defun socket-pipe-ready (s pipe metadata &key reconnect)
   "Peer handshake for PIPE completed.  Returns T, or NIL if the socket rejects the peer."
   (with-socket-lock (s)
+    (when (and (pipe-terminated pipe) (pipe-revivable pipe) (not (socket-closed-p s)))
+      (revive-pipe s pipe))
     (when (or (socket-closed-p s) (pipe-terminated pipe))
       (return-from socket-pipe-ready nil))
     (setf (pipe-peer-metadata pipe) metadata
@@ -362,6 +364,22 @@ Returns a fresh copy, or signals INVALID-ARGUMENT."
            t)
           (t (setf (pipe-connected pipe) nil)
              nil))))
+
+(defun revive-pipe (s pipe)
+  "With S locked: give a session's pipe that a ROUTER handover terminated (see
+PIPE-REVIVABLE) back to its session for a new connection, emptied and without
+its old routing id, as if fresh.  Leaves it terminated if S refuses it."
+  (setf (pipe-terminated pipe) nil
+        (pipe-revivable pipe) nil
+        (pipe-routing-id pipe) nil
+        (pipe-peer-metadata pipe) nil)
+  (mqueue-clear (pipe-in pipe))
+  (mqueue-clear (pipe-out pipe))
+  (unless (member pipe (socket-pipes s))
+    (setf (socket-pipes s) (append (socket-pipes s) (list pipe)))
+    (unless (xattach s pipe)
+      (setf (socket-pipes s) (delete pipe (socket-pipes s) :test #'eq)
+            (pipe-terminated pipe) t))))
 
 (defun socket-pipe-lost (s pipe)
   "The connection behind a persistent (connect-side) pipe dropped."
@@ -383,6 +401,8 @@ Returns a fresh copy, or signals INVALID-ARGUMENT."
 (defun %terminate-pipe (s pipe)
   "SOCKET-TERMINATE-PIPE with S's lock already held."
   (progn
+    ;; Terminating a pipe again makes it final, even one a handover made revivable.
+    (setf (pipe-revivable pipe) nil)
     (unless (pipe-terminated pipe)
       (setf (pipe-terminated pipe) t)
       (when (pipe-connected pipe)
