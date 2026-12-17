@@ -269,3 +269,23 @@
       (mapc #'raw-close fillers)
       (raw-close listener)
       (zmtp::sys-unlink path))))
+
+;;; A bind that fails after its socket is open closes it (and removes the ipc file).
+
+(test failed-bind-releases-socket-and-ipc-file
+  (with-ctx ()
+    (let ((pull (sock :pull))
+          (path (format nil "/tmp/zmtp-test-nofd-~D-~D.sock" (getpid) (incf *counter*))))
+      (unwind-protect
+           (dolist (ep (list "tcp://127.0.0.1:*" (format nil "ipc://~A" path)))
+             ;; One descriptor to spare: the listening socket gets it, so the
+             ;; listener's wakeup pipe cannot be made.
+             (with-fds-exhausted (:spare 1)
+               (is-true (handler-case (progn (bind pull ep) nil)
+                          (error () t))
+                        "bind ~A failed" ep)
+               (let ((raw (ignore-errors (zmtp::make-raw-socket :inet))))
+                 (is (not (null raw)) "the descriptor ~A took was released" ep)
+                 (raw-close raw)))
+             (is (not (file-exists-p path)) "no ipc file is left"))
+        (zmtp::sys-unlink path)))))

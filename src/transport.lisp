@@ -604,7 +604,7 @@ both are 0, only when the proxy closes the connection)."
         (%make-listener s endpoint address))))
 
 (defun %make-listener (s endpoint address)
-  (let (raw name ipc-path (ok nil))
+  (let (raw name ipc-path (bound nil) (ok nil))
     (unwind-protect
          (progn
            (ecase (first address)
@@ -633,14 +633,17 @@ both are 0, only when the proxy closes the connection)."
               (handler-case (raw-bind raw (make-sockaddr-un ipc-path))
                 (os-error (c)
                   (error 'address-in-use :errno (os-error-errno c)
-                                         :message (format nil "Cannot bind ~A: ~A" endpoint c))))))
+                                         :message (format nil "Cannot bind ~A: ~A" endpoint c))))
+              (setf bound t)))
            (raw-listen raw (opt s :backlog))
            (raw-nonblocking raw t)
-           (setf ok t)
-           (make-instance 'listener :socket s :raw raw :name name :requested endpoint
-                                    :ipc-path ipc-path))
-      (when (and raw (not ok))
-        (raw-close raw)))))
+           ;; Making the listener opens its wakeup pipe, which can fail too.
+           (prog1 (make-instance 'listener :socket s :raw raw :name name :requested endpoint
+                                           :ipc-path ipc-path)
+             (setf ok t)))
+      (unless ok
+        (when raw (raw-close raw))
+        (when bound (sys-unlink ipc-path))))))
 
 (defun adopt-listener (s endpoint address fd)
   "A listener on FD, the :use-fd option: a socket the caller already bound (and
@@ -817,8 +820,17 @@ leave the connections already accepted running."
              (error (c)
                (socket-event s :bind-failed (bind-failure-errno c) endpoint)
                (error c)))))
-    (setf (listener-thread l)
-          (context-spawn (socket-context s) "zmtp listener" (lambda () (listener-accept-loop l))))
+    (let ((ok nil))
+      (unwind-protect
+           (progn
+             (setf (listener-thread l)
+                   (context-spawn (socket-context s) "zmtp listener"
+                                  (lambda () (listener-accept-loop l))))
+             (setf ok t))
+        ;; No thread to close the socket (and remove the ipc file) when it ends.
+        (unless ok
+          (ignore-errors (close-listener-raw l))
+          (ignore-errors (wakeup-close (listener-wakeup l))))))
     (register-endpoint s l)
     (socket-event s :listening (raw-fd (listener-raw l))
                   (endpoint-name l))
