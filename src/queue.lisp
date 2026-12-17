@@ -14,7 +14,10 @@
   (hwm 1000 :type fixnum)
   (conflate nil)           ; keep only the newest message (ZMQ_CONFLATE)
   (reader-signal nil)
-  (writer-signal nil))
+  (writer-signal nil)
+  ;; NIL, or a function called (outside the mutex, before the reader is notified)
+  ;; each time the queue goes from empty to non-empty.  Read and set under MUTEX.
+  (arrival-hook nil))
 
 (defun mqueue-full-p (q)
   (let ((hwm (mqueue-hwm q)))
@@ -30,8 +33,9 @@ A conflating queue instead replaces whatever it holds.  Returns T if queued.
 The reader is only notified when the queue goes from empty to non-empty: a
 reader never sleeps while the queue has items, and every reader re-checks the
 queue under its own signaler's mutex before it sleeps, so the wakeup for the
-first item covers the ones that follow it."
-  (let ((pushed nil) (wake nil))
+first item covers the ones that follow it.  The arrival hook, if any, is
+called on that same transition."
+  (let ((pushed nil) (wake nil) (hook nil))
     (with-mutex ((mqueue-mutex q))
       (cond ((mqueue-conflate q)
              (let ((cell (list item)))
@@ -48,8 +52,11 @@ first item covers the ones that follow it."
                          wake t))
                (setf (mqueue-tail q) cell)
                (incf (mqueue-count q))
-               (setf pushed t)))))
+               (setf pushed t))))
+      (when wake
+        (setf hook (mqueue-arrival-hook q))))
     (when wake
+      (when hook (funcall hook))
       (notify (mqueue-reader-signal q)))
     pushed))
 
@@ -58,14 +65,16 @@ first item covers the ones that follow it."
 queue just holds ITEM).  Returns T."
   (if (mqueue-conflate q)
       (mqueue-push q item)
-      (let ((wake nil))
+      (let ((wake nil) (hook nil))
         (with-mutex ((mqueue-mutex q))
-          (setf wake (null (mqueue-head q)))
+          (setf wake (null (mqueue-head q))
+                hook (and wake (mqueue-arrival-hook q)))
           (push item (mqueue-head q))
           (unless (mqueue-tail q)
             (setf (mqueue-tail q) (mqueue-head q)))
           (incf (mqueue-count q)))
         (when wake
+          (when hook (funcall hook))
           (notify (mqueue-reader-signal q)))
         t)))
 
@@ -88,6 +97,15 @@ queue just holds ITEM).  Returns T."
 (defun mqueue-peek (q)
   (with-mutex ((mqueue-mutex q))
     (values (car (mqueue-head q)) (and (mqueue-head q) t))))
+
+(defun mqueue-watch (q hook)
+  "Make HOOK (or NIL for none) Q's arrival hook.  If HOOK is given and Q already
+holds messages, call it once now (outside the mutex), so no arrival is missed."
+  (let ((call nil))
+    (with-mutex ((mqueue-mutex q))
+      (setf (mqueue-arrival-hook q) hook
+            call (and hook (mqueue-head q) t)))
+    (when call (funcall hook))))
 
 (defun mqueue-clear (q)
   (with-mutex ((mqueue-mutex q))

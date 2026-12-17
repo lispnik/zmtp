@@ -331,7 +331,10 @@ wrong byte, and alists with duplicate keys."
                 (pmodel (loop repeat npipes collect (make-hash-table :test 'equalp)))
                 (global (make-hash-table :test 'equalp))
                 (expected '()))         ; XPUB up-queue model, newest first
-           (zmtp::with-socket-lock (s) (setf (zmtp::socket-pipes s) (copy-list pipes)))
+           ;; Attached as the socket attaches any pipe, so it reads what arrives on them.
+           (zmtp::with-socket-lock (s)
+             (setf (zmtp::socket-pipes s) (copy-list pipes))
+             (dolist (p pipes) (zmtp::xattach s p)))
            (labels ((all-topics ()
                       (remove-duplicates (loop for m in pmodel append (model-topics m)) :test #'equalp))
                     (process ()
@@ -407,7 +410,8 @@ wrong byte, and alists with duplicate keys."
                       (setf (nth k pipes) np
                             (nth k pmodel) (make-hash-table :test 'equalp))
                       (zmtp::with-socket-lock (s)
-                        (setf (zmtp::socket-pipes s) (append (zmtp::socket-pipes s) (list np))))))))
+                        (setf (zmtp::socket-pipes s) (append (zmtp::socket-pipes s) (list np)))
+                        (zmtp::xattach s np))))))
                (check-up nil)
                (when (zerop (mod i 10))
                  (let ((mt (zmtp::pub-mtrie s)))
