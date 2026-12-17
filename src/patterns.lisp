@@ -378,7 +378,7 @@ depth of the trie (the length of a topic) does not matter."
 (defclass req-socket (socket)
   ((state :initform :send)
    (reply-pipe :initform nil)
-   (request-id :initform (random #xFFFFFFFF))))  ; :req-correlate: id of the current request
+   (request-id :initform (random-u32))))  ; :req-correlate: id of the current request
 
 (defmethod xsend ((s req-socket) msg)
   (with-slots (state reply-pipe request-id) s
@@ -466,7 +466,9 @@ depth of the trie (the length of a topic) does not matter."
 ;;; ROUTER
 
 (defclass router-socket (socket)
-  ((next-id :initform (random #xFFFFFFFF))
+  ;; Generated routing ids are 0x00 followed by this counter, which starts at a
+  ;; random value as in libzmq, so ids do not repeat across restarts.
+  ((next-id :initform (random-u32))
    ;; :router-notify: (routing-id . pipe) for peers whose first connect is still to be
    ;; reported; those go out before anything the peer queued (see ROUTER-NOTE-READY).
    (pending-connects :initform '())))
@@ -477,10 +479,21 @@ depth of the trie (the length of a topic) does not matter."
                   (pipe-routing-id p) (octets= (pipe-routing-id p) id)))
            (socket-pipes s)))
 
+(defun random-u32 ()
+  "A 32-bit integer from the same random source as CURVE keys (not *RANDOM-STATE*,
+which starts out the same in every process on some Lisps)."
+  (u32be (random-octets 4) 0))
+
 (defun generate-routing-id (s)
+  "A routing id no pipe of S has: 0x00 and a 32-bit counter, like libzmq's.  As in
+libzmq, peers may declare ids starting with 0x00 too, so ids taken are skipped."
   (with-slots (next-id) s
-    (prog1 (put-u32be (make-octets 5) 1 next-id)
-      (setf next-id (logand (1+ next-id) #xFFFFFFFF)))))
+    (loop
+      (let ((id (put-u32be (make-octets 5) 1 next-id)))
+        (setf next-id (logand (1+ next-id) #xFFFFFFFF))
+        (unless (find-if (lambda (p) (and (pipe-routing-id p) (octets= (pipe-routing-id p) id)))
+                         (socket-pipes s))
+          (return id))))))
 
 (defmethod xpipe-ready ((s router-socket) pipe)
   ;; A connection made with :connect-routing-id keeps that id, whatever the peer

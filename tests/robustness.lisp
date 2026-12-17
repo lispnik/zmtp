@@ -63,3 +63,36 @@
       ;; The retried final frame goes out with the frame sent before it.
       (send push "tail")
       (is (equalp (list (str "head") (str "tail")) (recv-multipart pull))))))
+
+;;; ROUTER routing ids
+
+(test router-generated-ids-skip-ids-peers-declared
+  (with-ctx ()
+    (let* ((router (sock :router)) (ep (bind-fresh router :inproc))
+           (taken (octs 0 0 0 0 5))
+           (named (sock :dealer :routing-id taken))
+           (anon (sock :dealer)))
+      ;; A peer may declare an id starting with 0x00, as with libzmq.
+      (connect named ep)
+      (send named "named")
+      (is (equalp (list taken (str "named")) (recv-multipart router)))
+      ;; The next generated id would be the one NAMED took.
+      (setf (slot-value router 'zmtp::next-id) 5)
+      (connect anon ep)
+      (send anon "anon")
+      (let ((id (first (recv-multipart router))))
+        (is (= 5 (length id)))
+        (is (not (equalp taken id)) "a generated id must not repeat a peer's")
+        (send-multipart router (list id "to-anon"))
+        (send-multipart router (list taken "to-named"))
+        (is (string= "to-anon" (recv-string anon)))
+        (is (string= "to-named" (recv-string named)))))))
+
+(test router-id-counter-not-from-random-state
+  ;; Two ROUTERs made with the same *RANDOM-STATE* still start at different ids.
+  (with-ctx ()
+    (let* ((state (make-random-state nil))
+           (ids (loop repeat 4
+                      collect (let ((*random-state* (make-random-state state)))
+                                (slot-value (sock :router) 'zmtp::next-id)))))
+      (is (< 1 (length (remove-duplicates ids)))))))
