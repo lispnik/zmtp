@@ -39,9 +39,10 @@
 (defun make-conn (raw)
   (let* ((fd (raw-fd raw))
          (dup (handler-case (sys-dup fd)
-                (os-error ()
+                (os-error (c)
                   (raw-close raw)
-                  (error 'protocol-error :message "dup() failed")))))
+                  (error 'protocol-error :message "dup() failed"
+                                         :errno (os-error-errno c))))))
     (%make-conn :raw raw
                 :in (make-fd-input-stream fd)
                 :out (make-fd-output-stream dup)
@@ -502,7 +503,8 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
                                                                 :handshake-failed-auth
                                                                 :handshake-failed-protocol))
                                            (protocol-error :handshake-failed-protocol)
-                                           (t :handshake-failed-no-detail)))
+                                           (t :handshake-failed-no-detail))
+                                       (handshake-error-value c))
                          (error c)))
                      (engine-attach e)
                      (engine-event e :handshake-succeeded)
@@ -515,9 +517,14 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
            (storage-condition (c) (debug-log "reader: ~A" c)))
       (engine-stop e)
       (let ((writer (engine-writer e)))
-        (when (and writer (not (join-thread-within writer 5)))
-          (debug-log "writer did not stop; it will close its fd itself")
-          (conn-leave-out-to-writer (engine-conn e))))
+        (if (and writer (not (join-thread-within writer 5)))
+            (progn
+              (debug-log "writer did not stop; it will close its fd itself")
+              (conn-leave-out-to-writer (engine-conn e)))
+            ;; Only once the writer has stopped: wiping keys it is still using
+            ;; would have it encrypt under an all-zero key.
+            (let ((m (engine-mechanism e)))
+              (when m (ignore-errors (mechanism-wipe m))))))
       (let ((errno (conn-close (engine-conn e))))
         (when errno
           (engine-event e :close-failed errno)))

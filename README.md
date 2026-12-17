@@ -474,6 +474,12 @@ sys        the OS and threads: sockets, poll, pipes, errno via CFFI; fd streams;
   lifecycle, retries and authentication failures, `:immediate`, `:conflate`, and keepalive
   options reaching the kernel. Tests that need an IPv6 loopback or a link-local loopback
   address (macOS has `fe80::1%lo0`) skip themselves where there is none.
+- **Robustness**: a failed send leaving nothing behind, unique ROUTER ids, reconnect after
+  a handover, heartbeats under jittery round trips and slowly arriving frames, PING
+  floods, frames before authentication, running out of memory or file descriptors, failed
+  connection setup, GC while a thread is blocked in a read (CCL), close-on-exec,
+  dual-stack IPv6, ipc paths with wildcard characters, ZAP status codes, and CURVE
+  secrets being zeroed.
 - **Interop with libzmq 4.3.5**:
   - REQ/REP, DEALER/ROUTER, PUB/SUB, XPUB and PUSH/PULL in both directions
   - a libzmq REQ connecting to a Lisp REP over IPv6

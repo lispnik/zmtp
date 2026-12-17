@@ -69,7 +69,11 @@
   "Start a background thread tracked by CTX so CONTEXT-TERM can join it."
   (let* ((prefix (getf (context-options ctx) :thread-name-prefix))
          (name (if prefix (format nil "~A/~A" prefix name) name))
-         (thread (spawn name (lambda () (with-ignored-errors (name) (funcall fn))))))
+         (thread (spawn name (lambda ()
+                                   ;; Out of memory is not an ERROR; don't leave the
+                                   ;; thread to the debugger (fatal without one).
+                                   (handler-case (with-ignored-errors (name) (funcall fn))
+                                     (storage-condition (c) (debug-log "~A: ~A" name c)))))))
     (with-mutex ((context-mutex ctx))
       (setf (context-threads ctx)
             (cons thread (delete-if-not #'thread-alive-p (context-threads ctx)))))
@@ -80,7 +84,7 @@
 (defparameter +default-options+
   '(:sndhwm 1000 :rcvhwm 1000 :linger -1 :rcvtimeo -1 :sndtimeo -1
     :routing-id nil :reconnect-ivl 100 :reconnect-ivl-max 0
-    :heartbeat-ivl 0 :heartbeat-timeout nil :heartbeat-ttl 0 :handshake-ivl 30000
+    :heartbeat-ivl 0 :heartbeat-timeout -1 :heartbeat-ttl 0 :handshake-ivl 30000
     :maxmsgsize -1 :router-mandatory nil :xpub-verbose nil
     :plain-server nil :plain-username nil :plain-password nil
     :curve-server nil :curve-publickey nil :curve-secretkey nil :curve-serverkey nil

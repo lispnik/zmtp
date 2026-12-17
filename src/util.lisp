@@ -222,7 +222,9 @@ notifications are flushed (with the mutex temporarily released) before sleeping.
 
 (defun make-wakeup ()
   (multiple-value-bind (r w) (handler-case (sys-pipe)
-                              (os-error (c) (zerror 'invalid-argument "~A" c)))
+                              (os-error (c)
+                                (error 'invalid-argument :message (princ-to-string c)
+                                                         :errno (os-error-errno c))))
     (%make-wakeup r w)))
 
 (defparameter +wakeup-byte+ (make-array 1 :element-type '(unsigned-byte 8) :initial-element 1))
