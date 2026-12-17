@@ -32,3 +32,40 @@
         (raw-close server)
         (raw-close client)
         (raw-close listener)))))
+
+;;; Close-on-exec: programs the process runs must not inherit zmtp's descriptors.
+
+(defun cloexec-p (fd)
+  (let ((flags (cffi:foreign-funcall "fcntl" :int fd :int zmtp::+f-getfd+ :int)))
+    (and (>= flags 0) (logtest flags zmtp::+fd-cloexec+))))
+
+(test descriptors-are-close-on-exec
+  (multiple-value-bind (listener port) (tcp-listen)
+    (let* ((client (tcp-connect #(127 0 0 1) port))
+           (server (raw-accept-wait listener))
+           (dup (zmtp::sys-dup (zmtp::raw-fd client))))
+      (unwind-protect
+           (multiple-value-bind (r w) (zmtp::sys-pipe)
+             (unwind-protect
+                  (progn
+                    (is (cloexec-p (zmtp::raw-fd listener)))
+                    (is (cloexec-p (zmtp::raw-fd client)))
+                    (is (cloexec-p (zmtp::raw-fd server)) "accepted socket")
+                    (is (cloexec-p dup) "dup")
+                    (is (cloexec-p r) "pipe read end")
+                    (is (cloexec-p w) "pipe write end"))
+               (zmtp::sys-close r)
+               (zmtp::sys-close w)))
+        (zmtp::sys-close dup)
+        (raw-close server)
+        (raw-close client)
+        (raw-close listener))))
+  (with-ctx ()
+    (let* ((pull (sock :pull))
+           (push (sock :push)))
+      (connect push (bind-fresh pull :ipc))
+      (send push "x")
+      (is (string= "x" (recv-string pull)))
+      (let ((l (find-if (lambda (e) (typep e 'zmtp::listener)) (zmtp::socket-endpoints pull))))
+        (is (cloexec-p (zmtp::raw-fd (zmtp::listener-raw l))) "ipc listener")
+        (is (cloexec-p (zmtp::wakeup-read-fd (zmtp::listener-wakeup l))) "wakeup pipe")))))

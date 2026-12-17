@@ -110,6 +110,9 @@ releasing a lock this thread does not own."
 (defconstant +ipproto-ipv6+ 41)
 (defconstant +tcp-nodelay+ 1)
 (defconstant +shut-rdwr+ 2)
+(defconstant +f-getfd+ 1)
+(defconstant +f-setfd+ 2)
+(defconstant +fd-cloexec+ 1)
 (defconstant +f-getfl+ 3)
 (defconstant +f-setfl+ 4)
 (defparameter +o-nonblock+ #+linux #o4000 #+(or darwin freebsd) 4 #-(or linux darwin freebsd) nil)
@@ -138,16 +141,26 @@ releasing a lock this thread does not own."
       nil
       (errno)))
 
+(defun close-on-failure (fds fn)
+  "Call FN; if it fails, close the descriptors FDS before passing the error on."
+  (let ((ok nil))
+    (unwind-protect (multiple-value-prog1 (funcall fn) (setf ok t))
+      (unless ok (dolist (fd fds) (sys-close fd))))))
+
 (defun sys-pipe ()
-  "pipe(2): (values read-fd write-fd)."
+  "pipe(2): (values read-fd write-fd), both close-on-exec."
   (cffi:with-foreign-object (fds :int 2)
     (unless (zerop (cffi:foreign-funcall "pipe" :pointer fds :int))
       (os-fail "pipe"))
-    (values (cffi:mem-aref fds :int 0) (cffi:mem-aref fds :int 1))))
+    (let ((r (cffi:mem-aref fds :int 0)) (w (cffi:mem-aref fds :int 1)))
+      (close-on-failure (list r w) (lambda () (set-fd-cloexec r) (set-fd-cloexec w)))
+      (values r w))))
 
 (defun sys-dup (fd)
+  "dup(2); the new descriptor is close-on-exec."
   (let ((new (cffi:foreign-funcall "dup" :int fd :int)))
     (when (minusp new) (os-fail "dup"))
+    (close-on-failure (list new) (lambda () (set-fd-cloexec new)))
     new))
 
 ;;; On CCL, CFFI:WITH-POINTER-TO-VECTOR-DATA pins the vector by turning the
@@ -217,13 +230,27 @@ FD is non-blocking and cannot take more now.  Retries when interrupted."
 
 #+ecl (ffi:clines "#include <fcntl.h>")
 
+(defun fcntl-set (fd command value)
+  "fcntl(FD, COMMAND, VALUE) for a COMMAND taking an int.  fcntl is variadic, and
+on some ABIs (Apple arm64) a variadic argument is passed differently from a fixed
+one; CCL and ECL's foreign calls get this wrong there, so each Lisp gets a call
+that is known to work (CCL's #_ knows fcntl's prototype)."
+  #+ccl (#_fcntl fd command :int value)
+  #+ecl (ffi:c-inline (fd command value) (:int :int :int) :int "fcntl(#0, #1, #2)" :one-liner t)
+  #-(or ccl ecl) (cffi:foreign-funcall-varargs "fcntl" (:int fd :int command) :int value :int))
+
 (defun fcntl-setfl (fd flags)
-  "fcntl(FD, F_SETFL, FLAGS).  fcntl is variadic, and on some ABIs (Apple arm64)
-a variadic argument is passed differently from a fixed one; CCL and ECL's foreign
-calls get this wrong there, so each Lisp gets a call that is known to work."
+  "fcntl(FD, F_SETFL, FLAGS)."
   #+ccl (ccl::fd-set-flags fd flags)
-  #+ecl (ffi:c-inline (fd flags) (:int :int) :int "fcntl(#0, F_SETFL, #1)" :one-liner t)
-  #-(or ccl ecl) (cffi:foreign-funcall-varargs "fcntl" (:int fd :int +f-setfl+) :int flags :int))
+  #-ccl (fcntl-set fd +f-setfl+ flags))
+
+(defun set-fd-cloexec (fd)
+  "Mark FD close-on-exec, so programs this process runs do not inherit it."
+  (let ((flags (cffi:foreign-funcall "fcntl" :int fd :int +f-getfd+ :int)))
+    (when (minusp flags) (os-fail "fcntl"))
+    (unless (logtest flags +fd-cloexec+)
+      (when (minusp (fcntl-set fd +f-setfd+ (logior flags +fd-cloexec+)))
+        (os-fail "fcntl")))))
 
 (defun set-fd-nonblocking (fd on)
   (let ((flags (cffi:foreign-funcall "fcntl" :int fd :int +f-getfl+ :int)))
@@ -508,6 +535,9 @@ possibly empty, each address a vector of 4 or 16 octets."
   (ecase family (:inet +af-inet+) (:inet6 +af-inet6+) (:local +af-unix+)))
 
 (defun prepare-socket-fd (fd)
+  "Settings every socket zmtp makes or accepts gets: close-on-exec, and no SIGPIPE
+where the OS has a socket option for that.  Signals OS-ERROR."
+  (set-fd-cloexec fd)
   (when +so-nosigpipe+
     (setsockopt-int fd +sol-socket+ +so-nosigpipe+ 1)))
 
@@ -516,7 +546,7 @@ possibly empty, each address a vector of 4 or 16 octets."
   (let ((fd (cffi:foreign-funcall "socket" :int (family-code family) :int +sock-stream+
                                   :int (if (eq family :local) 0 +ipproto-tcp+) :int)))
     (when (minusp fd) (os-fail "socket"))
-    (prepare-socket-fd fd)
+    (close-on-failure (list fd) (lambda () (prepare-socket-fd fd)))
     (%make-raw-socket fd family)))
 
 (defun adopt-raw-socket (fd family)
@@ -573,9 +603,12 @@ connection waiting (non-blocking) or accepting failed."
                 (unless (and (minusp fd) (= (errno) +eintr+))
                   (return fd))))))
     (when (>= fd 0)
-      (prepare-socket-fd fd)
-      ;; Accepted sockets inherit O_NONBLOCK on BSDs but not on Linux; start blocking.
-      (set-fd-nonblocking fd nil)
+      (close-on-failure (list fd)
+                        (lambda ()
+                          (prepare-socket-fd fd)
+                          ;; Accepted sockets inherit O_NONBLOCK on BSDs but not on
+                          ;; Linux; start blocking.
+                          (set-fd-nonblocking fd nil)))
       (%make-raw-socket fd (raw-socket-family raw)))))
 
 (defun raw-local-address (raw)
