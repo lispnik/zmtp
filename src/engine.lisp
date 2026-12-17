@@ -81,7 +81,10 @@ one of them failed."
    (peer-minor :initform 1 :accessor engine-peer-minor)
    (state :initform :handshake :accessor engine-state)
    (stopping :initform nil :accessor engine-stopping)
-   (control :initform '() :accessor engine-control)
+   ;; Outbound control frames: a FIFO of (head . last-cons), plus at most one
+   ;; PONG (a newer PING's replaces an unsent one, as in libzmq).
+   (control :initform (cons nil nil) :reader engine-control)
+   (pong :initform nil :accessor engine-pong)
    (last-recv :initform (now-ms) :accessor engine-last-recv)
    (last-ping :initform (now-ms) :accessor engine-last-ping)
    ;; When the oldest PING still awaiting an answer went out, or NIL.  The writer
@@ -207,10 +210,37 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
     (when (engine-stopping e)
       (error 'protocol-error :message "Engine stopping"))))
 
+(defconstant +ping-max-context+ 16
+  "RFC 37: a PING's context is at most 16 octets; a PONG echoes no more.")
+
 (defun engine-queue-control (e body)
+  "Queue a control frame for the writer (O(1))."
   (with-signaler-locked ((engine-sig e))
-    (setf (engine-control e) (append (engine-control e) (list body)))
+    (let ((q (engine-control e))
+          (cell (list body)))
+      (if (car q)
+          (setf (cddr q) cell)
+          (setf (car q) cell))
+      (setf (cdr q) cell))
     (notify (engine-sig e))))
+
+(defun engine-pop-control (e)
+  "The next queued control frame, or NIL.  Call with the engine's signaler locked."
+  (or (shiftf (engine-pong e) nil)
+      (let ((q (engine-control e)))
+        (when (car q)
+          (prog1 (pop (car q))
+            (unless (car q) (setf (cdr q) nil)))))))
+
+(defun engine-control-pending-p (e)
+  (or (engine-pong e) (car (engine-control e))))
+
+(defun engine-queue-pong (e context)
+  "Answer a PING with CONTEXT (at most +PING-MAX-CONTEXT+ octets).  However fast PINGs arrive, at most one PONG waits to be sent."
+  (let ((pong (make-command "PONG" context)))
+    (with-signaler-locked ((engine-sig e))
+      (setf (engine-pong e) pong)
+      (notify (engine-sig e)))))
 
 (defun engine-handle-command (e body)
   (multiple-value-bind (name data) (parse-command body)
@@ -218,7 +248,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
            (when (>= (length data) 2)
              (let ((ttl (logior (ash (aref data 0) 8) (aref data 1))))
                (setf (engine-remote-ttl e) (and (plusp ttl) (* ttl 100))))
-             (engine-queue-control e (make-command "PONG" (sub-octets data 2)))))
+             (engine-queue-pong e (sub-octets data 2 (min (length data) (+ 2 +ping-max-context+))))))
           ((string= name "PONG") nil)
           ;; Subscriptions mean something only to a publisher; other sockets
           ;; ignore them rather than hand them up as data.
@@ -364,7 +394,7 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
         ;; handing its routing id over to a newer connection): close it.  A
         ;; session's pipe outlives its connections and is handled by the session.
         ((and (null (engine-session e)) (pipe-terminated (engine-pipe e))) :stop)
-        ((engine-control e) (list :command (pop (engine-control e))))
+        ((engine-control-pending-p e) (list :command (engine-pop-control e)))
         (t (let ((pipe (engine-pipe e)))
              ;; Count before popping so a lingering CLOSE never sees an empty
              ;; queue with nothing in flight while a message is in our hands.
@@ -396,7 +426,7 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
                (engine-write-frame e (second work) nil t))
               (t (engine-write-message e (second work))))
         (when (or (null work)
-                  (and (null (engine-control e)) (mqueue-empty-p (pipe-out (engine-pipe e)))))
+                  (and (not (engine-control-pending-p e)) (mqueue-empty-p (pipe-out (engine-pipe e)))))
           (finish-output out)
           (let ((pipe (engine-pipe e)))
             (unless (zerop (pipe-in-flight pipe))

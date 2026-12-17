@@ -103,3 +103,50 @@
                                           while ev collect ev))))
         (is (member :handshake-succeeded events))
         (is (not (member :disconnected events)) "never dropped: ~S" events)))))
+
+;;; PING floods
+
+(defun ping-command (ttl-ds context)
+  (zmtp::make-command "PING" (zmtp::put-u16be (zmtp::make-octets 2) 0 ttl-ds) context))
+
+(test ping-flood-keeps-one-short-pong
+  ;; Each PING's PONG replaces an unsent older one, and echoes at most 16
+  ;; octets of context (RFC 37), so a flood of PINGs cannot pile up PONGs.
+  (let ((e (make-instance 'zmtp::engine :sig (zmtp::make-signaler "test"))))
+    (dotimes (i 1000)
+      (zmtp::engine-handle-command
+       e (ping-command 0 (make-array 1000 :element-type '(unsigned-byte 8) :initial-element (mod i 256)))))
+    (let ((pong (zmtp::engine-pop-control e)))
+      (multiple-value-bind (name context) (zmtp::parse-command pong)
+        (is (string= "PONG" name))
+        (is (equalp (make-array 16 :element-type '(unsigned-byte 8) :initial-element (mod 999 256))
+                    context))))
+    (is (null (zmtp::engine-pop-control e)) "only the newest PONG was kept"))
+  ;; Other control frames queue in order.
+  (let ((e (make-instance 'zmtp::engine :sig (zmtp::make-signaler "test"))))
+    (dotimes (i 5) (zmtp::engine-queue-control e (octs i)))
+    (is (equalp (list (octs 0) (octs 1) (octs 2)) (loop repeat 3 collect (zmtp::engine-pop-control e))))
+    (zmtp::engine-queue-control e (octs 5))
+    (is (equalp (list (octs 3) (octs 4) (octs 5) nil) (loop repeat 4 collect (zmtp::engine-pop-control e))))
+    (zmtp::engine-queue-control e (octs 6))
+    (is (equalp (octs 6) (zmtp::engine-pop-control e)))))
+
+(test pong-echoes-at-most-16-octets-of-context
+  (with-ctx ()
+    (let* ((pair (sock :pair)) (ep (bind-fresh pair :tcp)))
+      (multiple-value-bind (st raw) (raw-null-peer ep :pair)
+        (declare (ignore raw))
+        (unwind-protect
+             (let ((context (make-array 100 :element-type '(unsigned-byte 8))))
+               (dotimes (i 100) (setf (aref context i) i))
+               (raw-peer-read-greeting st)
+               (zmtp::write-frame st (ping-command 0 context) :command t)
+               (finish-output st)
+               (let ((reader (zmtp::stream-reader st)))
+                 (loop
+                   (multiple-value-bind (body more command) (zmtp::read-frame reader)
+                     (declare (ignore more))
+                     (when (and command (zmtp::command-name-p body "PONG"))
+                       (is (equalp (subseq context 0 16) (nth-value 1 (zmtp::parse-command body))))
+                       (return))))))
+          (close-raw-stream st))))))
