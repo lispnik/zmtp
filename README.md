@@ -399,7 +399,7 @@ sys        the OS and threads: sockets, poll, pipes, errno via CFFI; fd streams;
   honest-looking peer can make us hold.) Growing copies under a third of the frame, so a
   frame within an explicit `:maxmsgsize` is read in one piece instead: the limit already
   says how much a peer may make us allocate. Before the handshake is done, a command
-  may not exceed 64 KiB.
+  may not exceed 256 KiB, and its buffer always grows with the data.
 - Copies: SEND keeps the caller's octet vector (one array can sit in many peers'
   queues), the engine writes it to the kernel through the Lisp's own fd-stream buffer, and the
   receiver gets one freshly allocated array per frame. Bypassing the stream buffers

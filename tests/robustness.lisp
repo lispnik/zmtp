@@ -154,7 +154,7 @@
 ;;; Memory a peer can pin before authenticating
 
 (test handshake-rejects-large-commands
-  ;; Before the handshake is done a command may not exceed 64 KiB: a peer that
+  ;; Before the handshake is done a command may not exceed 256 KiB: a peer that
   ;; declares more is dropped at once rather than given a buffer to fill.
   (with-ctx ()
     (let* ((pair (sock :pair)) (ep (bind-fresh pair :tcp)))
@@ -162,8 +162,8 @@
         (unwind-protect
              (progn
                (write-sequence (zmtp::make-greeting "NULL" nil) st)
-               ;; A long command frame header claiming 65537 octets, and no body.
-               (write-sequence (octs 6 0 0 0 0 0 1 0 1) st)
+               ;; A long command frame header claiming 262145 octets, and no body.
+               (write-sequence (octs 6 0 0 0 0 0 4 0 1) st)
                (finish-output st)
                (raw-peer-read-greeting st)
                (let ((start (zmtp::now-ms)))
@@ -320,3 +320,12 @@ of the original and NAME's arguments."
                (raw-peer-read-greeting st)
                (is (not (read-available-p raw 400)) "still waiting for HELLO"))
           (close-raw-stream st))))))
+
+(test handshake-command-buffer-grows-as-data-arrives
+  ;; Within the handshake limit, a command's declared size is not trusted: the
+  ;; buffer starts at 64 KiB whatever the header says.
+  (let* ((requests '())
+         (inner (zmtp::vector-reader (octs 6 0 0 0 0 0 3 0 0)))
+         (reader (lambda (n &rest into) (push n requests) (apply inner n into))))
+    (signals end-of-file (zmtp::read-frame reader :max-size (* 256 1024) :trust-max-size nil))
+    (is (= (* 64 1024) (first requests)))))

@@ -92,8 +92,9 @@ so a caller can tell a slowly arriving large frame from a dead peer."
   (write-sequence (frame-header (length body) more command) stream)
   (write-sequence body stream))
 
-(defun read-frame (reader &key (max-size nil))
-  "Read one frame.  Returns (values body more-p command-p)."
+(defun read-frame (reader &key (max-size nil) (trust-max-size t))
+  "Read one frame.  Returns (values body more-p command-p).  Unless TRUST-MAX-SIZE
+is false, a frame within MAX-SIZE is allocated whole before its body arrives."
   (let* ((flags (aref (funcall reader 1) 0))
          (size (if (logtest flags +flag-long+)
                    (u64be (funcall reader 8) 0)
@@ -108,7 +109,7 @@ so a caller can tell a slowly arriving large frame from a dead peer."
       (error 'protocol-error :message "Frame too large"))
     ;; Within an explicit MAX-SIZE (:maxmsgsize), the peer may make us allocate the
     ;; declared size, so read it in one piece without joining chunks.
-    (values (if (and max-size (<= size max-size))
+    (values (if (and max-size trust-max-size (<= size max-size))
                 (if (zerop size) (make-octets 0) (funcall reader size))
                 (read-frame-body reader size))
             (logtest flags +flag-more+)

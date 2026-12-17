@@ -7,10 +7,11 @@
 
 (in-package #:zmtp)
 
-;;; The largest command a peer may send before the handshake is done, which is
-;;; what an unauthenticated connection can make us allocate.  CURVE's INITIATE
-;;; and READY, metadata included, are far smaller.
-(defconstant +handshake-max-frame+ (* 64 1024))
+;;; The largest command a peer may send before the handshake is done.  Its
+;;; buffer grows only as the data arrives (READ-FRAME's TRUST-MAX-SIZE is off),
+;;; so a quiet connection holds at most 64 KiB; the limit still leaves room
+;;; for large metadata in READY or INITIATE.
+(defconstant +handshake-max-frame+ (* 256 1024))
 
 ;;; Raw socket I/O
 ;;;
@@ -174,7 +175,7 @@ it close that fd as it exits.  Returns T if handed over, NIL if it already exite
       (finish-output out)
       (loop
         (multiple-value-bind (body more command)
-            (read-frame reader :max-size +handshake-max-frame+)
+            (read-frame reader :max-size +handshake-max-frame+ :trust-max-size nil)
           (declare (ignore more))
           (unless command
             (error 'handshake-error :message "Data frame received during handshake"))
