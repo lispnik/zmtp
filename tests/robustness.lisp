@@ -217,3 +217,20 @@
                (send push "still listening")
                (is (string= "still listening" (recv-string pull)))))
         (raw-close client)))))
+
+(test session-retries-after-failed-connection-setup
+  (with-ctx ()
+    (let* ((pull (sock :pull))
+           (ep (bind-fresh pull :tcp))
+           (push (sock :push :reconnect-ivl 50))
+           (mon (monitored push))
+           (events '()))
+      ;; One descriptor to spare: the session's socket(2) gets it, so its dup() fails.
+      (with-fds-exhausted (:spare 1)
+        (connect push ep)
+        (setf events (collect-events mon 400)))
+      (is (find :connected events :key #'first) "events: ~S" events)
+      (is (find :connect-retried events :key #'first) "events: ~S" events)
+      ;; With descriptors again, the session reconnects.
+      (send push "reconnected")
+      (is (string= "reconnected" (recv-string pull))))))

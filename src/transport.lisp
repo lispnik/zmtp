@@ -843,12 +843,21 @@ leave the connections already accepted running."
                              nil))))
                (when raw
                  (socket-event s :connected (raw-fd raw)
-                               (endpoint-name session))
-                 (let ((e (make-instance 'engine :socket s :conn (make-conn raw)
-                                                 :sig (session-sig session)
-                                                 :pipe (session-pipe session)
-                                                 :session session
-                                                 :endpoint (endpoint-name session))))
+                               (endpoint-name session)))
+               (let ((e (and raw
+                             ;; Failing to set the connection up (dup() out of
+                             ;; descriptors, say) counts as a failed connect.
+                             (handler-case
+                                 (make-instance 'engine :socket s :conn (make-conn raw)
+                                                        :sig (session-sig session)
+                                                        :pipe (session-pipe session)
+                                                        :session session
+                                                        :endpoint (endpoint-name session))
+                               (error (c)
+                                 (debug-log "connect ~A: ~A" (endpoint-name session) c)
+                                 (ignore-errors (raw-close raw))
+                                 nil)))))
+                 (when e
                    (with-signaler-locked ((session-sig session))
                      (setf (session-engine session) e))
                    (if (session-stopping session)
