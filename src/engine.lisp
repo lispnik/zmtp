@@ -84,6 +84,9 @@ one of them failed."
    (control :initform '() :accessor engine-control)
    (last-recv :initform (now-ms) :accessor engine-last-recv)
    (last-ping :initform (now-ms) :accessor engine-last-ping)
+   ;; When the oldest PING still awaiting an answer went out, or NIL.  The writer
+   ;; sets it (before sending); the reader clears it on any inbound data.
+   (ping-sent :initform nil :accessor engine-ping-sent)
    (remote-ttl :initform nil :accessor engine-remote-ttl)
    (writer :initform nil :accessor engine-writer)
    (attached :initform nil :accessor engine-attached)))
@@ -226,6 +229,11 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
            (error 'protocol-error :message "Peer sent ERROR"))
           (t nil))))
 
+(defun engine-note-recv (e)
+  "Called by the reader as inbound data arrives: the peer is alive."
+  (setf (engine-last-recv e) (now-ms)
+        (engine-ping-sent e) nil))
+
 (defun engine-read-loop (e)
   (let* ((reader (stream-reader (conn-in (engine-conn e))))
          (m (engine-mechanism e))
@@ -235,7 +243,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
          (total 0))
     (loop
       (multiple-value-bind (body more command) (read-frame reader :max-size frame-limit)
-        (setf (engine-last-recv e) (now-ms))
+        (engine-note-recv e)
         (multiple-value-setq (body more command) (mechanism-decode m body more command))
         (if command
             (engine-handle-command e body)
@@ -262,12 +270,18 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
   (or (engine-opt e :heartbeat-timeout) (engine-heartbeat-ivl e)))
 
 (defun engine-timer-deadline (e)
+  "When ENGINE-CHECK-TIMERS next has something to do (absolute ms), or NIL.  Once
+it has passed, the check acts on it, so the writer never spins on a stale deadline."
   (let ((ivl (engine-heartbeat-ivl e))
         (ttl (engine-remote-ttl e))
+        (sent (engine-ping-sent e))
         (deadlines '()))
     (when ivl
       (push (+ (engine-last-ping e) ivl) deadlines)
-      (push (+ (engine-last-recv e) (engine-heartbeat-timeout e)) deadlines))
+      ;; As in libzmq, the timeout runs from the PING, not from the last data:
+      ;; a connection is dead when a PING goes unanswered (by anything) for that long.
+      (when sent
+        (push (+ sent (engine-heartbeat-timeout e)) deadlines)))
     (when ttl
       (push (+ (engine-last-recv e) ttl) deadlines))
     (and deadlines (reduce #'min deadlines))))
@@ -311,18 +325,23 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
       (let ((n (ignore-errors (raw-receive raw buf))))
         (when (or (null n) (zerop n))
           (return))
-        (setf (engine-last-recv e) (now-ms))
+        (engine-note-recv e)
         (engine-deliver e (list (subseq buf 0 n)))))))
 
 (defun engine-check-timers (e)
   (let ((now (now-ms))
         (ivl (engine-heartbeat-ivl e))
-        (ttl (engine-remote-ttl e)))
-    (when (and ivl (> (- now (engine-last-recv e)) (engine-heartbeat-timeout e)))
+        (ttl (engine-remote-ttl e))
+        (sent (engine-ping-sent e)))
+    (when (and ivl sent (>= now (+ sent (engine-heartbeat-timeout e))))
       (error 'protocol-error :message "Heartbeat timeout"))
-    (when (and ttl (> (- now (engine-last-recv e)) ttl))
+    (when (and ttl (>= now (+ (engine-last-recv e) ttl)))
       (error 'protocol-error :message "Peer heartbeat TTL expired"))
     (when (and ivl (>= now (+ (engine-last-ping e) ivl)))
+      ;; Start the timeout before the PING goes out, so an answer can't beat it;
+      ;; an older unanswered PING keeps its earlier start.
+      (unless (engine-ping-sent e)
+        (setf (engine-ping-sent e) now))
       (let ((ttl-ds (min #xFFFF (floor (or (engine-opt e :heartbeat-ttl) 0) 100))))
         (engine-write-frame e (make-command "PING" (put-u16be (make-octets 2) 0 ttl-ds)) nil t)
         (finish-output (conn-out (engine-conn e)))
