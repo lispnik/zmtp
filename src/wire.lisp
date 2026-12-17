@@ -15,12 +15,24 @@
 
 ;;; Readers
 
-(defun stream-reader (stream)
+(defconstant +read-step+ (* 64 1024))
+
+(defun stream-reader (stream &optional on-data)
+  "A reader over STREAM.  If ON-DATA is given, a read of more than +READ-STEP+
+octets is done in steps of that size, calling ON-DATA (no arguments) after each,
+so a caller can tell a slowly arriving large frame from a dead peer."
   (lambda (n &optional into (start 0))
     (let* ((v (or into (make-octets n)))
            (end (+ start n)))
-      (when (< (read-sequence v stream :start start :end end) end)
-        (error 'end-of-file :stream stream))
+      (flet ((fill-to (stop)
+               (when (< (read-sequence v stream :start start :end stop) stop)
+                 (error 'end-of-file :stream stream))
+               (setf start stop)))
+        (if (and on-data (> n +read-step+))
+            (loop while (< start end)
+                  do (fill-to (min end (+ start +read-step+)))
+                     (funcall on-data))
+            (fill-to end)))
       v)))
 
 (defun vector-reader (vector)

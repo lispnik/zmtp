@@ -171,3 +171,30 @@
                  (is (null (ignore-errors (loop (unless (read-byte st nil nil) (return nil))))))
                  (is (< (- (zmtp::now-ms) start) 2000) "dropped, not left waiting")))
           (close-raw-stream st))))))
+
+;;; Slow frames
+
+(test slow-large-frame-is-not-a-heartbeat-timeout
+  ;; A 1 MiB frame trickling in over about a second, in 64 KiB pieces 60 ms
+  ;; apart, with a 200 ms heartbeat timeout: the data arriving is the peer
+  ;; being alive, even though no frame completes for much longer than that.
+  (with-ctx ()
+    (let* ((pair (sock :pair :heartbeat-ivl 200)) (ep (bind-fresh pair :tcp))
+           (size (* 1024 1024))
+           (body (make-array size :element-type '(unsigned-byte 8) :initial-element 9)))
+      (multiple-value-bind (st raw) (raw-null-peer ep :pair)
+        (declare (ignore raw))
+        (unwind-protect
+             (let ((peer (bt2:make-thread
+                          (lambda ()
+                            (ignore-errors
+                             (write-sequence (zmtp::frame-header size nil nil) st)
+                             (loop for pos from 0 below size by 65536
+                                   do (write-sequence body st :start pos :end (+ pos 65536))
+                                      (finish-output st)
+                                      (sleep 0.06))
+                             t)))))
+               (is (eq t (bt2:join-thread peer)))
+               (let ((msg (recv pair)))
+                 (is (equalp body msg))))
+          (close-raw-stream st))))))

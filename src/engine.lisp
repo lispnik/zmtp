@@ -268,7 +268,7 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
         (engine-ping-sent e) nil))
 
 (defun engine-read-loop (e)
-  (let* ((reader (stream-reader (conn-in (engine-conn e))))
+  (let* ((reader (stream-reader (conn-in (engine-conn e)) (lambda () (engine-note-recv e))))
          (m (engine-mechanism e))
          (max (effective-maxmsgsize (engine-socket e)))
          (frame-limit (and max (+ max 64)))
