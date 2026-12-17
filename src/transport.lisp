@@ -726,33 +726,59 @@ already open (each costs a reader and a writer thread)."
   (with-socket-lock (s)
     (decf (socket-accepted-count s))))
 
+(defun condition-errno (c)
+  "The errno behind the condition C, or 0 if it has none."
+  (or (os-error-errno c)
+      (and (typep c 'zmtp-error) (zmtp-error-errno c))
+      0))
+
 (defun listener-start-engine (l ctx new)
+  "Start an engine for the accepted connection NEW, or close NEW and report
+:accept-failed.  Never signals: one failed connection must not stop the listener."
   (let ((s (listener-socket l)))
-    (if (and (accept-permitted-p s new) (claim-connection-slot s))
-        (let ((started nil))
-          ;; Once the engine thread runs, it releases the slot when it ends.
-          (unwind-protect (progn (%listener-start-engine l ctx new) (setf started t))
-            (unless started (release-connection-slot s))))
-        (progn
-          (raw-close new)
-          (socket-event s :accept-failed 0 (endpoint-name l))))))
+    (handler-case
+        (if (and (accept-permitted-p s new) (claim-connection-slot s))
+            (let ((started nil))
+              ;; Once the engine thread runs, it releases the slot when it ends.
+              (unwind-protect (progn (%listener-start-engine l ctx new) (setf started t))
+                (unless started (release-connection-slot s))))
+            (progn
+              (raw-close new)
+              (socket-event s :accept-failed 0 (endpoint-name l))))
+      (error (c)
+        (debug-log "~A: setting up an accepted connection: ~A" (endpoint-name l) c)
+        (ignore-errors (raw-close new))
+        (socket-event s :accept-failed (condition-errno c) (endpoint-name l))))))
 
 (defun %listener-start-engine (l ctx new)
-  (apply-buffer-and-tos-options (listener-socket l) new)
-  (apply-tcp-options (listener-socket l) new)
-  (socket-event (listener-socket l) :accepted (raw-fd new)
-                (endpoint-name l))
-  (let ((e (make-instance 'engine :socket (listener-socket l) :conn (make-conn new)
-                                  :sig (make-signaler "engine")
-                                  :endpoint (endpoint-name l))))
-    (with-mutex ((listener-mutex l))
-      (push e (listener-engines l)))
-    (context-spawn ctx "zmtp connection"
-                   (lambda ()
-                     (unwind-protect (engine-run e)
-                       (release-connection-slot (listener-socket l))
-                       (with-mutex ((listener-mutex l))
-                         (setf (listener-engines l) (delete e (listener-engines l)))))))))
+  "Start an engine thread for NEW.  If that fails, whatever was set up for it is
+undone (NEW closed, the engine forgotten) before the error is passed on."
+  (let ((s (listener-socket l)))
+    (apply-buffer-and-tos-options s new)
+    (apply-tcp-options s new)
+    (socket-event s :accepted (raw-fd new) (endpoint-name l))
+    (let ((conn (make-conn new))        ; closes NEW if it fails
+          (e nil)
+          (started nil))
+      (unwind-protect
+           (progn
+             (setf e (make-instance 'engine :socket s :conn conn
+                                            :sig (make-signaler "engine")
+                                            :endpoint (endpoint-name l)))
+             (with-mutex ((listener-mutex l))
+               (push e (listener-engines l)))
+             (context-spawn ctx "zmtp connection"
+                            (lambda ()
+                              (unwind-protect (engine-run e)
+                                (release-connection-slot s)
+                                (with-mutex ((listener-mutex l))
+                                  (setf (listener-engines l) (delete e (listener-engines l)))))))
+             (setf started t))
+        (unless started
+          (when e
+            (with-mutex ((listener-mutex l))
+              (setf (listener-engines l) (delete e (listener-engines l)))))
+          (ignore-errors (conn-close conn)))))))
 
 (defmethod endpoint-stop-accepting ((l listener))
   "Stop accepting and close the listening socket (freeing its port or ipc file), but

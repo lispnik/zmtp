@@ -192,3 +192,28 @@
                (send push "still listening")
                (is (string= "still listening" (recv-string pull)))))
         (raw-close client)))))
+
+(test listener-survives-failed-connection-setup
+  (with-ctx ()
+    (let* ((pull (sock :pull))
+           (mon (monitored pull))
+           (ep (bind-fresh pull :tcp))
+           (client (tcp-socket)))
+      (events-until mon :listening)
+      (unwind-protect
+           (let ((events '()))
+             ;; One descriptor to spare: accept(2) gets it, so the engine's dup() fails.
+             (with-fds-exhausted (:spare 1)
+               (zmtp::raw-connect-blocking client (zmtp::make-sockaddr #(127 0 0 1)
+                                                                      (endpoint-port-number ep)))
+               (setf events (collect-events mon 500)))
+             (is (find :accept-failed events :key #'first) "events: ~S" events)
+             (is (null (zmtp::listener-engines
+                        (find-if (lambda (e) (typep e 'zmtp::listener))
+                                 (zmtp::socket-endpoints pull))))
+                 "the failed connection's engine is forgotten")
+             (let ((push (sock :push)))
+               (connect push ep)
+               (send push "still listening")
+               (is (string= "still listening" (recv-string pull)))))
+        (raw-close client)))))
