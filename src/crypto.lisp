@@ -57,6 +57,7 @@ Used by tests to make handshakes deterministic.  NIL means Ironclad's OS PRNG.")
             do (let ((w (aref x word)))
                  (dotimes (k 4)
                    (setf (aref out (+ pos k)) (ldb (byte 8 (* 8 k)) w)))))
+      (fill x 0)
       out)))
 
 ;;; X25519
@@ -89,43 +90,84 @@ Used by tests to make handshakes deterministic.  NIL means Ironclad's OS PRNG.")
 
 (defconstant +box-overhead+ 16)
 
+;;; The keystream's first 32 octets are the Poly1305 key; the rest encrypts the
+;;; message.  Ironclad's stream mode keeps its place in the keystream between
+;;; calls, so the message can be processed in place or into a separate array.
+
+(defun xsalsa20-cipher (key nonce)
+  (ironclad:make-cipher :xsalsa20 :key key :mode :stream :initialization-vector nonce))
+
 (defun xsalsa20-xor (key nonce data)
   "Return a fresh vector: 32 keystream octets followed by DATA XOR keystream[32..]."
-  (let ((buf (make-octets (+ 32 (length data))))
-        (cipher (ironclad:make-cipher :xsalsa20 :key key :mode :stream
-                                                :initialization-vector nonce)))
+  (let ((buf (make-octets (+ 32 (length data)))))
     (replace buf data :start1 32)
-    (ironclad:encrypt-in-place cipher buf)
+    (ironclad:encrypt-in-place (xsalsa20-cipher key nonce) buf)
     buf))
 
-(defun poly1305 (key data &key (start 0))
+(defun poly1305-key (cipher)
+  "The next 32 keystream octets of CIPHER (a fresh vector, to be wiped by the caller)."
+  (let ((k (make-octets 32)))
+    (ironclad:encrypt-in-place cipher k)
+    k))
+
+(defun poly1305 (key data &key (start 0) (end (length data)))
   (let ((mac (ironclad:make-mac :poly1305 key)))
-    (ironclad:update-mac mac data :start start)
+    (ironclad:update-mac mac data :start start :end end)
     (ironclad:produce-mac mac)))
+
+(defun secretbox-into (buf start end nonce key)
+  "crypto_secretbox in place: encrypt BUF[START,END) and write the 16-octet tag
+to BUF[START-16,START).  Returns BUF."
+  (let* ((cipher (xsalsa20-cipher key nonce))
+         (mac-key (poly1305-key cipher)))
+    (ironclad:encrypt-in-place cipher buf :start start :end end)
+    (replace buf (poly1305 mac-key buf :start start :end end) :start1 (- start 16))
+    (fill mac-key 0)
+    buf))
 
 (defun secretbox (message nonce key)
   "NaCl crypto_secretbox: returns tag(16) || ciphertext."
-  (let* ((buf (xsalsa20-xor key nonce message))
-         (tag (poly1305 (subseq buf 0 32) buf :start 32))
-         (out (make-octets (+ 16 (length message)))))
-    (replace out tag)
-    (replace out buf :start1 16 :start2 32)
-    out))
+  (let ((out (make-octets (+ 16 (length message)))))
+    (replace out message :start1 16)
+    (secretbox-into out 16 (length out) nonce key)))
 
-(defun secretbox-open (box nonce key)
-  "Inverse of SECRETBOX; returns the plaintext or NIL if authentication fails."
-  (when (< (length box) 16)
+(defun secretbox-open (box nonce key &key (start 0) (end (length box)) (skip 0))
+  "Inverse of SECRETBOX for the box in BOX[START,END).  Returns the plaintext, or
+NIL if authentication fails.  The tag is checked before anything is decrypted, and
+the plaintext is decrypted straight into one fresh vector.  With SKIP, the first
+SKIP plaintext octets are left out of that vector and returned as a second value."
+  (when (< (- end start) (+ 16 skip))
     (return-from secretbox-open nil))
-  (let* ((buf (xsalsa20-xor key nonce (sub-octets box 16)))
-         (tag (poly1305 (subseq buf 0 32) box :start 16)))
-    (when (ironclad:constant-time-equal tag (subseq box 0 16))
-      (subseq buf 32))))
+  (let* ((cipher (xsalsa20-cipher key nonce))
+         (mac-key (poly1305-key cipher))
+         (ct (+ start 16))
+         (tag (poly1305 mac-key box :start ct :end end))
+         (diff 0))
+    (declare (type (unsigned-byte 8) diff))
+    (fill mac-key 0)
+    ;; Constant time: OR every difference rather than stopping at the first.
+    (dotimes (i 16)
+      (setf diff (logior diff (logxor (aref tag i) (aref box (+ start i))))))
+    (when (zerop diff)
+      (let ((skipped (make-octets skip))
+            (out (make-octets (- end ct skip))))
+        (when (plusp skip)
+          (ironclad:encrypt cipher box skipped :plaintext-start ct :plaintext-end (+ ct skip)))
+        (ironclad:encrypt cipher box out :plaintext-start (+ ct skip) :plaintext-end end)
+        (values out skipped)))))
 
 (defun box-beforenm (public secret)
-  (hsalsa20 (x25519 secret public) (make-octets 16)))
+  "The crypto_box shared key HSalsa20(X25519(SECRET, PUBLIC), 0)."
+  (let ((shared (x25519 secret public)))
+    (unwind-protect (hsalsa20 shared (make-octets 16))
+      (fill shared 0))))
 
 (defun box (message nonce public secret)
-  (secretbox message nonce (box-beforenm public secret)))
+  (let ((k (box-beforenm public secret)))
+    (unwind-protect (secretbox message nonce k)
+      (fill k 0))))
 
 (defun box-open (box nonce public secret)
-  (secretbox-open box nonce (box-beforenm public secret)))
+  (let ((k (box-beforenm public secret)))
+    (unwind-protect (secretbox-open box nonce k)
+      (fill k 0))))
