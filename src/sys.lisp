@@ -150,14 +150,53 @@ releasing a lock this thread does not own."
     (when (minusp new) (os-fail "dup"))
     new))
 
+;;; On CCL, CFFI:WITH-POINTER-TO-VECTOR-DATA pins the vector by turning the
+;;; garbage collector off (CCL::WITHOUT-GCING) for every thread until it returns,
+;;; so a read or write that blocks there would stop GC in the whole process.  CCL
+;;; therefore reads and writes through foreign memory and copies, pinning only
+;;; around the (non-blocking) copy.  SBCL pins without stopping the GC, and ECL's
+;;; GC does not move vectors, so they use the vector in place.
+
+(defun copy-octets-to-foreign (vector start end pointer)
+  (cffi:with-pointer-to-vector-data (p vector)
+    (cffi:foreign-funcall "memcpy" :pointer pointer :pointer (cffi:inc-pointer p start)
+                          :size (- end start) :pointer)))
+
+(defun copy-foreign-to-octets (pointer vector start count)
+  (cffi:with-pointer-to-vector-data (p vector)
+    (cffi:foreign-funcall "memcpy" :pointer (cffi:inc-pointer p start) :pointer pointer
+                          :size count :pointer)))
+
+(defmacro with-io-pointer ((pointer vector start end direction) &body body)
+  "Run BODY, which may block, with POINTER at the octets of VECTOR between START
+and END.  DIRECTION :in copies what BODY stored there back into VECTOR (BODY
+returns the count stored, or NIL); :out fills the memory from VECTOR first."
+  #-ccl (declare (ignore direction))
+  #-ccl (let ((p (gensym)))
+          `(cffi:with-pointer-to-vector-data (,p ,vector)
+             (let ((,pointer (cffi:inc-pointer ,p ,start)))
+               ,@body)))
+  #+ccl (let ((v (gensym)) (s (gensym)) (e (gensym)) (r (gensym)))
+          `(let* ((,v ,vector) (,s ,start) (,e ,end)
+                  (,pointer (cffi:foreign-alloc :uint8 :count (max 1 (- ,e ,s)))))
+             (unwind-protect
+                  (progn
+                    ,@(when (eq direction :out)
+                        `((copy-octets-to-foreign ,v ,s ,e ,pointer)))
+                    (let ((,r (progn ,@body)))
+                      ,@(when (eq direction :in)
+                          `((when (and ,r (plusp ,r))
+                              (copy-foreign-to-octets ,pointer ,v ,s ,r))))
+                      ,r))
+               (cffi:foreign-free ,pointer)))))
+
 (defun sys-read (fd buffer &key (start 0) (end (length buffer)))
   "read(2) into BUFFER (a simple octet vector) between START and END.  Returns the
 count (0 at end of file), or NIL if FD is non-blocking and nothing is there.
 Retries when interrupted."
-  (cffi:with-pointer-to-vector-data (p buffer)
+  (with-io-pointer (p buffer start end :in)
     (loop
-      (let ((n (cffi:foreign-funcall "read" :int fd :pointer (cffi:inc-pointer p start)
-                                     :size (- end start) :long)))
+      (let ((n (cffi:foreign-funcall "read" :int fd :pointer p :size (- end start) :long)))
         (cond ((>= n 0) (return n))
               (t (let ((e (errno)))
                    (cond ((= e +eintr+))
@@ -167,10 +206,9 @@ Retries when interrupted."
 (defun sys-write (fd buffer &key (start 0) (end (length buffer)))
   "write(2) from BUFFER between START and END.  Returns the count written, or NIL if
 FD is non-blocking and cannot take more now.  Retries when interrupted."
-  (cffi:with-pointer-to-vector-data (p buffer)
+  (with-io-pointer (p buffer start end :out)
     (loop
-      (let ((n (cffi:foreign-funcall "write" :int fd :pointer (cffi:inc-pointer p start)
-                                     :size (- end start) :long)))
+      (let ((n (cffi:foreign-funcall "write" :int fd :pointer p :size (- end start) :long)))
         (cond ((>= n 0) (return n))
               (t (let ((e (errno)))
                    (cond ((= e +eintr+))
@@ -317,15 +355,19 @@ Returns true if it is (or has an error or hung up)."
 
 (defmacro with-sockaddr-call ((fn fd sockaddr) &body on-failure)
   "Call FN(fd, sockaddr, len); evaluate ON-FAILURE (with ERRNO bound) if it fails."
-  (let ((sa (gensym)) (p (gensym)) (r (gensym)))
-    `(let ((,sa ,sockaddr))
-       (let ((,r (cffi:with-pointer-to-vector-data (,p ,sa)
-                   (cffi:foreign-funcall ,fn :int ,fd :pointer ,p :unsigned-int (length ,sa) :int))))
-         (if (zerop ,r)
-             t
-             (let ((errno (errno)))
-               (declare (ignorable errno))
-               ,@on-failure))))))
+  (let ((sa (gensym)) (p (gensym)) (failed (gensym)))
+    `(let* ((,sa ,sockaddr)
+            ;; A connect may block (see WITH-IO-POINTER).  NIL, or the errno.
+            (,failed (with-io-pointer (,p ,sa 0 (length ,sa) :out)
+                       (if (zerop (cffi:foreign-funcall ,fn :int ,fd :pointer ,p
+                                                        :unsigned-int (length ,sa) :int))
+                           nil
+                           (errno)))))
+       (if (null ,failed)
+           t
+           (let ((errno ,failed))
+             (declare (ignorable errno))
+             ,@on-failure)))))
 
 (defmacro sockname-octets (fn fd)
   "getsockname(2) or getpeername(2) (FN, a literal name) of FD as raw sockaddr
