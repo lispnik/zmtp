@@ -339,6 +339,8 @@ filter them. The messages use libzmq's `zmq_socket_monitor` layout (a 6-byte eve
 frame, then the endpoint), and events raised while no PAIR socket is connected to the
 monitor endpoint are dropped. `:connect-delayed` (value EINPROGRESS) means a TCP connect
 is under way; `:bind-failed` (value the errno) comes just before `bind` signals;
+`:accept-failed` carries the errno of a failed accept or connection setup (0 when a
+filter or `:max-connections` turned the peer away);
 `:close-failed` replaces `:closed` when a listener's socket or ipc file, or a
 connection's socket, cannot be closed or removed.
 
