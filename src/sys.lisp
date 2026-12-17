@@ -109,7 +109,11 @@ releasing a lock this thread does not own."
 (defconstant +ipproto-tcp+ 6)
 (defconstant +ipproto-ipv6+ 41)
 (defconstant +tcp-nodelay+ 1)
+(defparameter +ipv6-v6only+ #+linux 26 #+(or darwin freebsd) 27 #-(or linux darwin freebsd) nil)
 (defconstant +shut-rdwr+ 2)
+(defconstant +f-getfd+ 1)
+(defconstant +f-setfd+ 2)
+(defconstant +fd-cloexec+ 1)
 (defconstant +f-getfl+ 3)
 (defconstant +f-setfl+ 4)
 (defparameter +o-nonblock+ #+linux #o4000 #+(or darwin freebsd) 4 #-(or linux darwin freebsd) nil)
@@ -123,12 +127,28 @@ releasing a lock this thread does not own."
 (defparameter +so-nosigpipe+ #+darwin #x1022 #+freebsd #x0800 #-(or darwin freebsd) nil
   "Keeps writes to a closed socket from raising SIGPIPE (Linux has no such option).")
 
+(defconstant +enoent+ 2)
 (defconstant +eintr+ 4)
+(defconstant +enomem+ 12)
+(defconstant +enfile+ 23)
+(defconstant +emfile+ 24)
+(defparameter +enobufs+ #+linux 105 #+(or darwin freebsd) 55 #-(or linux darwin freebsd) nil)
 (defconstant +einval+ 22)
 (defparameter +eagain+ #+linux 11 #+(or darwin freebsd) 35 #-(or linux darwin freebsd) nil)
 (defparameter +einprogress+ #+linux 115 #+(or darwin freebsd) 36 #-(or linux darwin freebsd) nil)
 (defparameter +eaddrinuse+ #+linux 98 #+(or darwin freebsd) 48 #-(or linux darwin freebsd) nil)
 (defparameter +econnrefused+ #+linux 111 #+(or darwin freebsd) 61 #-(or linux darwin freebsd) nil)
+
+;;; Files
+
+(defun sys-unlink (path)
+  "unlink(2) the file named by the string PATH, taken as is (no pathname parsing;
+relative to the process's working directory).  Returns NIL if it is gone (or was
+never there), else the errno."
+  (if (zerop (cffi:foreign-funcall "unlink" :string path :int))
+      nil
+      (let ((e (errno)))
+        (if (= e +enoent+) nil e))))
 
 ;;; Plain file descriptors
 
@@ -138,26 +158,75 @@ releasing a lock this thread does not own."
       nil
       (errno)))
 
+(defun close-on-failure (fds fn)
+  "Call FN; if it fails, close the descriptors FDS before passing the error on."
+  (let ((ok nil))
+    (unwind-protect (multiple-value-prog1 (funcall fn) (setf ok t))
+      (unless ok (dolist (fd fds) (sys-close fd))))))
+
 (defun sys-pipe ()
-  "pipe(2): (values read-fd write-fd)."
+  "pipe(2): (values read-fd write-fd), both close-on-exec."
   (cffi:with-foreign-object (fds :int 2)
     (unless (zerop (cffi:foreign-funcall "pipe" :pointer fds :int))
       (os-fail "pipe"))
-    (values (cffi:mem-aref fds :int 0) (cffi:mem-aref fds :int 1))))
+    (let ((r (cffi:mem-aref fds :int 0)) (w (cffi:mem-aref fds :int 1)))
+      (close-on-failure (list r w) (lambda () (set-fd-cloexec r) (set-fd-cloexec w)))
+      (values r w))))
 
 (defun sys-dup (fd)
+  "dup(2); the new descriptor is close-on-exec."
   (let ((new (cffi:foreign-funcall "dup" :int fd :int)))
     (when (minusp new) (os-fail "dup"))
+    (close-on-failure (list new) (lambda () (set-fd-cloexec new)))
     new))
+
+;;; On CCL, CFFI:WITH-POINTER-TO-VECTOR-DATA pins the vector by turning the
+;;; garbage collector off (CCL::WITHOUT-GCING) for every thread until it returns,
+;;; so a read or write that blocks there would stop GC in the whole process.  CCL
+;;; therefore reads and writes through foreign memory and copies, pinning only
+;;; around the (non-blocking) copy.  SBCL pins without stopping the GC, and ECL's
+;;; GC does not move vectors, so they use the vector in place.
+
+(defun copy-octets-to-foreign (vector start end pointer)
+  (cffi:with-pointer-to-vector-data (p vector)
+    (cffi:foreign-funcall "memcpy" :pointer pointer :pointer (cffi:inc-pointer p start)
+                          :size (- end start) :pointer)))
+
+(defun copy-foreign-to-octets (pointer vector start count)
+  (cffi:with-pointer-to-vector-data (p vector)
+    (cffi:foreign-funcall "memcpy" :pointer (cffi:inc-pointer p start) :pointer pointer
+                          :size count :pointer)))
+
+(defmacro with-io-pointer ((pointer vector start end direction) &body body)
+  "Run BODY, which may block, with POINTER at the octets of VECTOR between START
+and END.  DIRECTION :in copies what BODY stored there back into VECTOR (BODY
+returns the count stored, or NIL); :out fills the memory from VECTOR first."
+  #-ccl (declare (ignore direction))
+  #-ccl (let ((p (gensym)))
+          `(cffi:with-pointer-to-vector-data (,p ,vector)
+             (let ((,pointer (cffi:inc-pointer ,p ,start)))
+               ,@body)))
+  #+ccl (let ((v (gensym)) (s (gensym)) (e (gensym)) (r (gensym)))
+          `(let* ((,v ,vector) (,s ,start) (,e ,end)
+                  (,pointer (cffi:foreign-alloc :uint8 :count (max 1 (- ,e ,s)))))
+             (unwind-protect
+                  (progn
+                    ,@(when (eq direction :out)
+                        `((copy-octets-to-foreign ,v ,s ,e ,pointer)))
+                    (let ((,r (progn ,@body)))
+                      ,@(when (eq direction :in)
+                          `((when (and ,r (plusp ,r))
+                              (copy-foreign-to-octets ,pointer ,v ,s ,r))))
+                      ,r))
+               (cffi:foreign-free ,pointer)))))
 
 (defun sys-read (fd buffer &key (start 0) (end (length buffer)))
   "read(2) into BUFFER (a simple octet vector) between START and END.  Returns the
 count (0 at end of file), or NIL if FD is non-blocking and nothing is there.
 Retries when interrupted."
-  (cffi:with-pointer-to-vector-data (p buffer)
+  (with-io-pointer (p buffer start end :in)
     (loop
-      (let ((n (cffi:foreign-funcall "read" :int fd :pointer (cffi:inc-pointer p start)
-                                     :size (- end start) :long)))
+      (let ((n (cffi:foreign-funcall "read" :int fd :pointer p :size (- end start) :long)))
         (cond ((>= n 0) (return n))
               (t (let ((e (errno)))
                    (cond ((= e +eintr+))
@@ -167,10 +236,9 @@ Retries when interrupted."
 (defun sys-write (fd buffer &key (start 0) (end (length buffer)))
   "write(2) from BUFFER between START and END.  Returns the count written, or NIL if
 FD is non-blocking and cannot take more now.  Retries when interrupted."
-  (cffi:with-pointer-to-vector-data (p buffer)
+  (with-io-pointer (p buffer start end :out)
     (loop
-      (let ((n (cffi:foreign-funcall "write" :int fd :pointer (cffi:inc-pointer p start)
-                                     :size (- end start) :long)))
+      (let ((n (cffi:foreign-funcall "write" :int fd :pointer p :size (- end start) :long)))
         (cond ((>= n 0) (return n))
               (t (let ((e (errno)))
                    (cond ((= e +eintr+))
@@ -179,13 +247,27 @@ FD is non-blocking and cannot take more now.  Retries when interrupted."
 
 #+ecl (ffi:clines "#include <fcntl.h>")
 
+(defun fcntl-set (fd command value)
+  "fcntl(FD, COMMAND, VALUE) for a COMMAND taking an int.  fcntl is variadic, and
+on some ABIs (Apple arm64) a variadic argument is passed differently from a fixed
+one; CCL and ECL's foreign calls get this wrong there, so each Lisp gets a call
+that is known to work (CCL's #_ knows fcntl's prototype)."
+  #+ccl (#_fcntl fd command :int value)
+  #+ecl (ffi:c-inline (fd command value) (:int :int :int) :int "fcntl(#0, #1, #2)" :one-liner t)
+  #-(or ccl ecl) (cffi:foreign-funcall-varargs "fcntl" (:int fd :int command) :int value :int))
+
 (defun fcntl-setfl (fd flags)
-  "fcntl(FD, F_SETFL, FLAGS).  fcntl is variadic, and on some ABIs (Apple arm64)
-a variadic argument is passed differently from a fixed one; CCL and ECL's foreign
-calls get this wrong there, so each Lisp gets a call that is known to work."
+  "fcntl(FD, F_SETFL, FLAGS)."
   #+ccl (ccl::fd-set-flags fd flags)
-  #+ecl (ffi:c-inline (fd flags) (:int :int) :int "fcntl(#0, F_SETFL, #1)" :one-liner t)
-  #-(or ccl ecl) (cffi:foreign-funcall-varargs "fcntl" (:int fd :int +f-setfl+) :int flags :int))
+  #-ccl (fcntl-set fd +f-setfl+ flags))
+
+(defun set-fd-cloexec (fd)
+  "Mark FD close-on-exec, so programs this process runs do not inherit it."
+  (let ((flags (cffi:foreign-funcall "fcntl" :int fd :int +f-getfd+ :int)))
+    (when (minusp flags) (os-fail "fcntl"))
+    (unless (logtest flags +fd-cloexec+)
+      (when (minusp (fcntl-set fd +f-setfd+ (logior flags +fd-cloexec+)))
+        (os-fail "fcntl")))))
 
 (defun set-fd-nonblocking (fd on)
   (let ((flags (cffi:foreign-funcall "fcntl" :int fd :int +f-getfl+ :int)))
@@ -240,7 +322,10 @@ resumed for the time that remains."
                          (max 0 (ceiling (* 1000 (- deadline (get-internal-real-time)))
                                          internal-time-units-per-second))
                          -1))
-               (result (cffi:foreign-funcall "poll" :pointer buf :unsigned-int n :int wait :int)))
+               (result (cffi:foreign-funcall "poll" :pointer buf
+                                            ;; nfds_t
+                                            #+linux :unsigned-long #-linux :unsigned-int n
+                                            :int wait :int)))
           (cond ((>= result 0)
                  (return (loop for i below n
                                collect (cffi:mem-ref buf :unsigned-short (+ (* 8 i) 6)))))
@@ -317,15 +402,19 @@ Returns true if it is (or has an error or hung up)."
 
 (defmacro with-sockaddr-call ((fn fd sockaddr) &body on-failure)
   "Call FN(fd, sockaddr, len); evaluate ON-FAILURE (with ERRNO bound) if it fails."
-  (let ((sa (gensym)) (p (gensym)) (r (gensym)))
-    `(let ((,sa ,sockaddr))
-       (let ((,r (cffi:with-pointer-to-vector-data (,p ,sa)
-                   (cffi:foreign-funcall ,fn :int ,fd :pointer ,p :unsigned-int (length ,sa) :int))))
-         (if (zerop ,r)
-             t
-             (let ((errno (errno)))
-               (declare (ignorable errno))
-               ,@on-failure))))))
+  (let ((sa (gensym)) (p (gensym)) (failed (gensym)))
+    `(let* ((,sa ,sockaddr)
+            ;; A connect may block (see WITH-IO-POINTER).  NIL, or the errno.
+            (,failed (with-io-pointer (,p ,sa 0 (length ,sa) :out)
+                       (if (zerop (cffi:foreign-funcall ,fn :int ,fd :pointer ,p
+                                                        :unsigned-int (length ,sa) :int))
+                           nil
+                           (errno)))))
+       (if (null ,failed)
+           t
+           (let ((errno ,failed))
+             (declare (ignorable errno))
+             ,@on-failure)))))
 
 (defmacro sockname-octets (fn fd)
   "getsockname(2) or getpeername(2) (FN, a literal name) of FD as raw sockaddr
@@ -463,6 +552,9 @@ possibly empty, each address a vector of 4 or 16 octets."
   (ecase family (:inet +af-inet+) (:inet6 +af-inet6+) (:local +af-unix+)))
 
 (defun prepare-socket-fd (fd)
+  "Settings every socket zmtp makes or accepts gets: close-on-exec, and no SIGPIPE
+where the OS has a socket option for that.  Signals OS-ERROR."
+  (set-fd-cloexec fd)
   (when +so-nosigpipe+
     (setsockopt-int fd +sol-socket+ +so-nosigpipe+ 1)))
 
@@ -471,7 +563,11 @@ possibly empty, each address a vector of 4 or 16 octets."
   (let ((fd (cffi:foreign-funcall "socket" :int (family-code family) :int +sock-stream+
                                   :int (if (eq family :local) 0 +ipproto-tcp+) :int)))
     (when (minusp fd) (os-fail "socket"))
-    (prepare-socket-fd fd)
+    (close-on-failure (list fd) (lambda () (prepare-socket-fd fd)))
+    ;; Dual stack, as in libzmq: an IPv6 socket bound to :: takes IPv4 peers too
+    ;; (the OS default differs: FreeBSD's is IPv6 only).
+    (when (and (eq family :inet6) +ipv6-v6only+)
+      (setsockopt-int fd +ipproto-ipv6+ +ipv6-v6only+ 0))
     (%make-raw-socket fd family)))
 
 (defun adopt-raw-socket (fd family)
@@ -519,19 +615,33 @@ on in the background, so that case waits for it and reads its outcome."
                (if (eql err 0) (values t 0) (values nil (or err +eintr+))))))))
 
 (defun raw-accept (raw)
-  "accept(2) on the listening RAW.  Returns the new RAW-SOCKET, or NIL if there is no
-connection waiting (non-blocking) or accepting failed."
+  "accept(2) on the listening RAW.  Returns the new RAW-SOCKET; or NIL and NIL if
+there is no connection waiting (non-blocking); or NIL and the errno if accepting
+failed (EMFILE when out of descriptors, for instance)."
   (let ((fd (loop
               (let ((fd (cffi:foreign-funcall "accept" :int (raw-socket-fd raw)
                                               :pointer (cffi:null-pointer)
                                               :pointer (cffi:null-pointer) :int)))
-                (unless (and (minusp fd) (= (errno) +eintr+))
-                  (return fd))))))
-    (when (>= fd 0)
-      (prepare-socket-fd fd)
-      ;; Accepted sockets inherit O_NONBLOCK on BSDs but not on Linux; start blocking.
-      (set-fd-nonblocking fd nil)
-      (%make-raw-socket fd (raw-socket-family raw)))))
+                (if (>= fd 0)
+                    (return fd)
+                    (let ((e (errno)))
+                      (cond ((= e +eintr+))
+                            ((eql e +eagain+) (return-from raw-accept (values nil nil)))
+                            (t (return-from raw-accept (values nil e))))))))))
+    (handler-case
+        (close-on-failure (list fd)
+                          (lambda ()
+                            (prepare-socket-fd fd)
+                            ;; Accepted sockets inherit O_NONBLOCK on BSDs but not on
+                            ;; Linux; start blocking.
+                            (set-fd-nonblocking fd nil)))
+      (os-error (c) (return-from raw-accept (values nil (os-error-errno c)))))
+    (%make-raw-socket fd (raw-socket-family raw))))
+
+(defun resource-shortage-errno-p (errno)
+  "Whether ERRNO says the process or system ran out of descriptors or memory, which
+retrying at once will not cure."
+  (and errno (or (member errno (list +emfile+ +enfile+ +enomem+)) (eql errno +enobufs+)) t))
 
 (defun raw-local-address (raw)
   "(values address-vector port) RAW is bound to (TCP), or NIL."

@@ -138,51 +138,77 @@ systems without such an option it is ignored."
 (defvar *connect-endpoint* ""
   "The endpoint a session is connecting to, for the :connect-delayed event.")
 
+(defun connect-failed (errno what)
+  (error (if (eql errno +econnrefused+) 'connection-refused 'host-unreachable)
+         :errno errno
+         :message (format nil "~A: ~A" what (if errno (strerror errno) "failed"))))
+
+(defun nonblocking-connect (s raw sockaddr stopped-p what)
+  "Connect the non-blocking RAW to SOCKADDR.  Waits for a connect under way until it
+completes, STOPPED-P returns true (signalling SOCKET-CLOSED) or :connect-timeout ms
+pass (0: only when the OS gives up).  Failures signal CONNECTION-REFUSED or
+HOST-UNREACHABLE, with WHAT in the message."
+  (multiple-value-bind (done errno) (raw-connect raw sockaddr)
+    (unless done
+      ;; A connect interrupted by a signal goes on in the background, like one in
+      ;; progress.  Anything else failed, including EAGAIN (Linux, when a unix
+      ;; socket's listen backlog is full): the caller retries later, as libzmq does.
+      (unless (or (eql errno +einprogress+) (eql errno +eintr+))
+        (connect-failed errno what))
+      (socket-event s :connect-delayed errno *connect-endpoint*)
+      (let* ((fd (raw-fd raw))
+             (timeout (opt s :connect-timeout))
+             (deadline (and timeout (plusp timeout) (+ (now-ms) timeout))))
+        (loop
+          (when (funcall stopped-p)
+            (error 'socket-closed :message "Connect cancelled"))
+          (when (and deadline (>= (now-ms) deadline))
+            (error 'host-unreachable
+                   :message (format nil "connect timed out after ~D ms" timeout)))
+          (when (wait-fd fd :output 0.1)
+            (return)))
+        (let ((err (getsockopt-int fd +sol-socket+ +so-error+)))
+          (unless (eql err 0)
+            (connect-failed err what)))))))
+
 (defun tcp-connect (s address scope-id port stopped-p)
   "Connect a fresh TCP socket to ADDRESS:PORT.  The connect runs in non-blocking mode,
 so it gives up when STOPPED-P returns true or after :connect-timeout ms (0: only when
 the OS does).  Returns the connected RAW-SOCKET."
-  (let* ((raw (make-tcp-socket address))
-         (fd (raw-fd raw))
-         (ok nil))
-    (flet ((fail (fmt &rest args)
-             (error 'host-unreachable :message (apply #'format nil fmt args)))
-           (fail-errno (errno)
-             (error (if (eql errno +econnrefused+) 'connection-refused 'host-unreachable)
-                    :errno errno
-                    :message (format nil "connect: ~A" (if errno (strerror errno) "failed")))))
-      (unwind-protect
-           (progn
-             ;; Buffer sizes before the SYN, so the window scale reflects :rcvbuf.
-             (apply-buffer-and-tos-options s raw)
-             (apply-bindtodevice s raw)
-             (apply-tcp-maxrt s raw)
-             (raw-nonblocking raw t)
-             (multiple-value-bind (done errno) (raw-connect raw (make-sockaddr address port scope-id))
-               (unless done
-                 (unless (eql errno +einprogress+)
-                   (fail-errno errno))
-                 (socket-event s :connect-delayed errno *connect-endpoint*)
-                 (let* ((timeout (opt s :connect-timeout))
-                        (deadline (and timeout (plusp timeout) (+ (now-ms) timeout))))
-                   (loop
-                     (when (funcall stopped-p)
-                       (error 'socket-closed :message "Connect cancelled"))
-                     (when (and deadline (>= (now-ms) deadline))
-                       (fail "connect timed out after ~D ms" timeout))
-                     (when (wait-fd fd :output 0.1)
-                       (return))))
-                 (let ((err (getsockopt-int fd +sol-socket+ +so-error+)))
-                   (unless (eql err 0)
-                     (fail-errno err)))))
-             (raw-nonblocking raw nil)
-             ;; Again, as macOS resets the buffer sizes when the connection is set up.
-             (apply-buffer-and-tos-options s raw)
-             (apply-tcp-options s raw)
-             (setf ok t)
-             raw)
-        (unless ok
-          (raw-close raw))))))
+  (let ((raw (make-tcp-socket address))
+        (ok nil))
+    (unwind-protect
+         (progn
+           ;; Buffer sizes before the SYN, so the window scale reflects :rcvbuf.
+           (apply-buffer-and-tos-options s raw)
+           (apply-bindtodevice s raw)
+           (apply-tcp-maxrt s raw)
+           (raw-nonblocking raw t)
+           (nonblocking-connect s raw (make-sockaddr address port scope-id) stopped-p "connect")
+           (raw-nonblocking raw nil)
+           ;; Again, as macOS resets the buffer sizes when the connection is set up.
+           (apply-buffer-and-tos-options s raw)
+           (apply-tcp-options s raw)
+           (setf ok t)
+           raw)
+      (unless ok
+        (raw-close raw)))))
+
+(defun ipc-connect (s path stopped-p)
+  "Connect a fresh unix-domain socket to PATH, like TCP-CONNECT."
+  (let ((raw (make-raw-socket :local))
+        (ok nil))
+    (unwind-protect
+         (progn
+           (apply-buffer-and-tos-options s raw)
+           (raw-nonblocking raw t)
+           (nonblocking-connect s raw (make-sockaddr-un path) stopped-p
+                                (format nil "connect ~A" path))
+           (raw-nonblocking raw nil)
+           (setf ok t)
+           raw)
+      (unless ok
+        (raw-close raw)))))
 
 (defun tcp-bind (raw address scope-id port endpoint)
   "Bind RAW to ADDRESS:PORT, signalling ADDRESS-IN-USE or INVALID-ARGUMENT."
@@ -407,20 +433,7 @@ connection is made through that SOCKS5 proxy."
                  (unless ok
                    (raw-close raw))))))))
     (:ipc
-     (let ((raw (make-raw-socket :local))
-           (ok nil))
-       (unwind-protect
-            (progn
-              (apply-buffer-and-tos-options s raw)
-              (multiple-value-bind (done errno) (raw-connect-blocking raw (make-sockaddr-un (second address)))
-                (unless done
-                  (error (if (eql errno +econnrefused+) 'connection-refused 'host-unreachable)
-                         :errno errno
-                         :message (format nil "connect ~A: ~A" (second address) (strerror errno)))))
-              (setf ok t)
-              raw)
-         (unless ok
-           (raw-close raw)))))))
+     (ipc-connect s (second address) stopped-p))))
 
 (defun register-endpoint (s ep)
   "Record EP on S; if S was closed meanwhile, stop EP and signal."
@@ -591,7 +604,7 @@ both are 0, only when the proxy closes the connection)."
         (%make-listener s endpoint address))))
 
 (defun %make-listener (s endpoint address)
-  (let (raw name ipc-path (ok nil))
+  (let (raw name ipc-path (bound nil) (ok nil))
     (unwind-protect
          (progn
            (ecase (first address)
@@ -612,20 +625,25 @@ both are 0, only when the proxy closes the connection)."
               (setf ipc-path (second address)
                     raw (make-raw-socket :local)
                     name endpoint)
-              (when (probe-file ipc-path)
-                (ignore-errors (delete-file ipc-path)))
+              ;; A file left behind by an earlier run would make bind fail.  The
+              ;; path is used as is, not as a Lisp pathname (where * ? [ are
+              ;; wildcards and relative names follow *default-pathname-defaults*).
+              (sys-unlink ipc-path)
               (apply-buffer-and-tos-options s raw)
               (handler-case (raw-bind raw (make-sockaddr-un ipc-path))
                 (os-error (c)
                   (error 'address-in-use :errno (os-error-errno c)
-                                         :message (format nil "Cannot bind ~A: ~A" endpoint c))))))
+                                         :message (format nil "Cannot bind ~A: ~A" endpoint c))))
+              (setf bound t)))
            (raw-listen raw (opt s :backlog))
            (raw-nonblocking raw t)
-           (setf ok t)
-           (make-instance 'listener :socket s :raw raw :name name :requested endpoint
-                                    :ipc-path ipc-path))
-      (when (and raw (not ok))
-        (raw-close raw)))))
+           ;; Making the listener opens its wakeup pipe, which can fail too.
+           (prog1 (make-instance 'listener :socket s :raw raw :name name :requested endpoint
+                                           :ipc-path ipc-path)
+             (setf ok t)))
+      (unless ok
+        (when raw (raw-close raw))
+        (when bound (sys-unlink ipc-path))))))
 
 (defun adopt-listener (s endpoint address fd)
   "A listener on FD, the :use-fd option: a socket the caller already bound (and
@@ -672,9 +690,9 @@ ENDPOINT names the transport, and for tcp the address family must match FD's."
   "Close L's socket (and remove its ipc file).  Returns NIL, or the errno of a failure."
   (let ((path (slot-value l 'ipc-path))
         (failed (raw-close (listener-raw l))))
-    (when (and path (probe-file path))
-      (handler-case (delete-file path)
-        (error () (setf failed (or failed (errno) 0)))))
+    (when path
+      (let ((errno (sys-unlink path)))
+        (when errno (setf failed (or failed errno)))))
     failed))
 
 (defun listener-accept-loop (l)
@@ -691,9 +709,17 @@ ENDPOINT names the transport, and for tcp the address family must match FD's."
                                                 (cons (wakeup-read-fd wakeup) +pollin+))
                                           5000)))
                     (when (and (plusp (first revents)) (not (listener-stopping l)))
-                      (let ((new (ignore-errors (raw-accept raw))))
-                        (cond ((null new)
-                               (socket-event s :accept-failed 0 (endpoint-name l)))
+                      (multiple-value-bind (new errno)
+                          (handler-case (raw-accept raw)
+                            (error (c) (values nil (or (os-error-errno c) 0))))
+                        (cond ((and (null new) (null errno))) ; gone before we got to it
+                              ((null new)
+                               (socket-event s :accept-failed errno (endpoint-name l))
+                               ;; Out of descriptors or memory: the connection stays
+                               ;; queued and the socket readable, so polling again at
+                               ;; once would spin.  Wait a little (a stop still wakes us).
+                               (when (resource-shortage-errno-p errno)
+                                 (os-poll (list (cons (wakeup-read-fd wakeup) +pollin+)) 100)))
                               ((listener-stopping l)
                                (raw-close new))
                               (t (listener-start-engine l ctx new)))))))
@@ -716,33 +742,59 @@ already open (each costs a reader and a writer thread)."
   (with-socket-lock (s)
     (decf (socket-accepted-count s))))
 
+(defun condition-errno (c)
+  "The errno behind the condition C, or 0 if it has none."
+  (or (os-error-errno c)
+      (and (typep c 'zmtp-error) (zmtp-error-errno c))
+      0))
+
 (defun listener-start-engine (l ctx new)
+  "Start an engine for the accepted connection NEW, or close NEW and report
+:accept-failed.  Never signals: one failed connection must not stop the listener."
   (let ((s (listener-socket l)))
-    (if (and (accept-permitted-p s new) (claim-connection-slot s))
-        (let ((started nil))
-          ;; Once the engine thread runs, it releases the slot when it ends.
-          (unwind-protect (progn (%listener-start-engine l ctx new) (setf started t))
-            (unless started (release-connection-slot s))))
-        (progn
-          (raw-close new)
-          (socket-event s :accept-failed 0 (endpoint-name l))))))
+    (handler-case
+        (if (and (accept-permitted-p s new) (claim-connection-slot s))
+            (let ((started nil))
+              ;; Once the engine thread runs, it releases the slot when it ends.
+              (unwind-protect (progn (%listener-start-engine l ctx new) (setf started t))
+                (unless started (release-connection-slot s))))
+            (progn
+              (raw-close new)
+              (socket-event s :accept-failed 0 (endpoint-name l))))
+      (error (c)
+        (debug-log "~A: setting up an accepted connection: ~A" (endpoint-name l) c)
+        (ignore-errors (raw-close new))
+        (socket-event s :accept-failed (condition-errno c) (endpoint-name l))))))
 
 (defun %listener-start-engine (l ctx new)
-  (apply-buffer-and-tos-options (listener-socket l) new)
-  (apply-tcp-options (listener-socket l) new)
-  (socket-event (listener-socket l) :accepted (raw-fd new)
-                (endpoint-name l))
-  (let ((e (make-instance 'engine :socket (listener-socket l) :conn (make-conn new)
-                                  :sig (make-signaler "engine")
-                                  :endpoint (endpoint-name l))))
-    (with-mutex ((listener-mutex l))
-      (push e (listener-engines l)))
-    (context-spawn ctx "zmtp connection"
-                   (lambda ()
-                     (unwind-protect (engine-run e)
-                       (release-connection-slot (listener-socket l))
-                       (with-mutex ((listener-mutex l))
-                         (setf (listener-engines l) (delete e (listener-engines l)))))))))
+  "Start an engine thread for NEW.  If that fails, whatever was set up for it is
+undone (NEW closed, the engine forgotten) before the error is passed on."
+  (let ((s (listener-socket l)))
+    (apply-buffer-and-tos-options s new)
+    (apply-tcp-options s new)
+    (socket-event s :accepted (raw-fd new) (endpoint-name l))
+    (let ((conn (make-conn new))        ; closes NEW if it fails
+          (e nil)
+          (started nil))
+      (unwind-protect
+           (progn
+             (setf e (make-instance 'engine :socket s :conn conn
+                                            :sig (make-signaler "engine")
+                                            :endpoint (endpoint-name l)))
+             (with-mutex ((listener-mutex l))
+               (push e (listener-engines l)))
+             (context-spawn ctx "zmtp connection"
+                            (lambda ()
+                              (unwind-protect (engine-run e)
+                                (release-connection-slot s)
+                                (with-mutex ((listener-mutex l))
+                                  (setf (listener-engines l) (delete e (listener-engines l)))))))
+             (setf started t))
+        (unless started
+          (when e
+            (with-mutex ((listener-mutex l))
+              (setf (listener-engines l) (delete e (listener-engines l)))))
+          (ignore-errors (conn-close conn)))))))
 
 (defmethod endpoint-stop-accepting ((l listener))
   "Stop accepting and close the listening socket (freeing its port or ipc file), but
@@ -768,8 +820,17 @@ leave the connections already accepted running."
              (error (c)
                (socket-event s :bind-failed (bind-failure-errno c) endpoint)
                (error c)))))
-    (setf (listener-thread l)
-          (context-spawn (socket-context s) "zmtp listener" (lambda () (listener-accept-loop l))))
+    (let ((ok nil))
+      (unwind-protect
+           (progn
+             (setf (listener-thread l)
+                   (context-spawn (socket-context s) "zmtp listener"
+                                  (lambda () (listener-accept-loop l))))
+             (setf ok t))
+        ;; No thread to close the socket (and remove the ipc file) when it ends.
+        (unless ok
+          (ignore-errors (close-listener-raw l))
+          (ignore-errors (wakeup-close (listener-wakeup l))))))
     (register-endpoint s l)
     (socket-event s :listening (raw-fd (listener-raw l))
                   (endpoint-name l))
@@ -807,12 +868,21 @@ leave the connections already accepted running."
                              nil))))
                (when raw
                  (socket-event s :connected (raw-fd raw)
-                               (endpoint-name session))
-                 (let ((e (make-instance 'engine :socket s :conn (make-conn raw)
-                                                 :sig (session-sig session)
-                                                 :pipe (session-pipe session)
-                                                 :session session
-                                                 :endpoint (endpoint-name session))))
+                               (endpoint-name session)))
+               (let ((e (and raw
+                             ;; Failing to set the connection up (dup() out of
+                             ;; descriptors, say) counts as a failed connect.
+                             (handler-case
+                                 (make-instance 'engine :socket s :conn (make-conn raw)
+                                                        :sig (session-sig session)
+                                                        :pipe (session-pipe session)
+                                                        :session session
+                                                        :endpoint (endpoint-name session))
+                               (error (c)
+                                 (debug-log "connect ~A: ~A" (endpoint-name session) c)
+                                 (ignore-errors (raw-close raw))
+                                 nil)))))
+                 (when e
                    (with-signaler-locked ((session-sig session))
                      (setf (session-engine session) e))
                    (if (session-stopping session)
