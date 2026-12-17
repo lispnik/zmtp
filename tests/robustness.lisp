@@ -197,3 +197,22 @@
                           (notany #'zmtp::pipe-connected (zmtp::socket-pipes xpub))))))
       (is (= 0 (socket-option xpub :topics-count)))
       (signals zmtp:again (recv xpub :dontwait t)))))
+
+;;; Timing option values
+
+(test handshake-and-heartbeat-option-values
+  (with-ctx ()
+    (let ((s (sock :dealer)))
+      (dolist (v '(0 -1 30000))
+        (setf (socket-option s :handshake-ivl) v)
+        (is (eql v (socket-option s :handshake-ivl))))
+      (dolist (v '(-1 0 nil 5000))
+        (setf (socket-option s :heartbeat-timeout) v)
+        (is (eql v (socket-option s :heartbeat-timeout))))
+      (setf (socket-option s :heartbeat-ivl) 0)
+      (setf (socket-option s :heartbeat-ttl) 6553599)
+      (signals zmtp:invalid-argument (setf (socket-option s :handshake-ivl) -2))
+      (signals zmtp:invalid-argument (setf (socket-option s :handshake-ivl) "100"))
+      (signals zmtp:invalid-argument (setf (socket-option s :heartbeat-timeout) -5))
+      (signals zmtp:invalid-argument (setf (socket-option s :heartbeat-ivl) -1))
+      (signals zmtp:invalid-argument (setf (socket-option s :heartbeat-ttl) 6553600)))))

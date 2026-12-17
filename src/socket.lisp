@@ -300,6 +300,20 @@ Returns a fresh copy, or signals INVALID-ARGUMENT."
        (when (and value (> (length value) 255))
          (zerror 'invalid-argument ":connect-routing-id is longer than 255 octets")))
      (case key
+       ;; As in libzmq, :handshake-ivl 0 means no handshake timeout and a
+       ;; :heartbeat-timeout of 0 or -1 (or NIL) means "use :heartbeat-ivl";
+       ;; -1 for :handshake-ivl is also taken as no timeout.
+       ((:handshake-ivl :heartbeat-timeout)
+        (unless (or (null value) (and (integerp value) (>= value -1)))
+          (zerror 'invalid-argument "~S must be an integer of at least -1, not ~S" key value)))
+       (:heartbeat-ivl
+        (unless (or (null value) (and (integerp value) (>= value 0)))
+          (zerror 'invalid-argument ":heartbeat-ivl must be a non-negative integer, not ~S" value)))
+       (:heartbeat-ttl
+        ;; Sent in deciseconds in a 16-bit field, as libzmq limits it.
+        (unless (or (null value) (and (integerp value) (<= 0 value 6553599)))
+          (zerror 'invalid-argument ":heartbeat-ttl must be an integer from 0 to 6553599, not ~S"
+                  value)))
        (:router-notify
         ;; A list of :connect and/or :disconnect (a lone keyword is taken as a list).
         (setf value (if (listp value) value (list value)))
