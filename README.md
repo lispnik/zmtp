@@ -398,6 +398,11 @@ sys        the OS and threads: sockets, poll, pipes, errno via CFFI; fd streams;
   every matching peer in a single walk, whatever the number of peers. As in libzmq, a
   PUB holds each peer's topics as a set, and an XSUB forwards every subscribe but a
   cancel only when it drops the last reference.
+- A PUB or XPUB socket learns of new subscriptions without polling its peers: when a
+  peer's inbound queue goes from empty to non-empty, the queue adds the peer to a list
+  on the socket, and each send (or XPUB receive) reads only the peers on that list.
+  With nothing new it checks one slot, so publishing to one subscriber costs the same
+  however many idle peers are connected.
 - A frame larger than 64 KiB is read into a 64 KiB buffer that grows fourfold each time
   it fills, so memory grows with the data that arrives (at most four times it), not with
   the size a peer declares in the frame header. (`:maxmsgsize` still bounds what an
@@ -467,8 +472,9 @@ sys        the OS and threads: sockets, poll, pipes, errno via CFFI; fd streams;
   TCP, heartbeats, handshake timeout against a silent peer, maxmsgsize, unbind/rebind, and
   context termination waking blocked calls.
 - **Features**: the subscription trie (including 5,000 topics and PUB/SUB with 3,000
-  subscriptions), PUB delivering once to overlapping subscriptions and forgetting departed
-  peers, IPv6 loopback and wildcard binds, connecting to a host name over IPv6, falling
+  subscriptions), PUB delivering once to overlapping subscriptions, applying a subscription
+  from one of many peers on the next send, and forgetting departed peers, IPv6
+  loopback and wildcard binds, connecting to a host name over IPv6, falling
   back to a host name's second address, link-local addresses with a scope, connect
   timeouts and closing during a pending connect, monitor events for the server and client
   lifecycle, retries and authentication failures, `:immediate`, `:conflate`, and keepalive
@@ -508,7 +514,7 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
 | PUSH→PULL, 16-byte messages | 3 to 4 million msg/s over inproc, 1.5 to 2 million over TCP loopback |
 | PUSH→PULL over TCP, CURVE | about 310k msg/s for 16-byte messages, about 110 MB/s for 4 KB messages |
 | Connect to first message over TCP | about 0.3 ms without security, about 1.3 ms with CURVE (12 X25519 operations) |
-| PUB to subscribers on distinct topics | about 540k msg/s with 500 subscribers, 140k with 2,000 |
+| PUB to one of many subscribers on distinct topics | about 2 million msg/s, with 10, 500 or 2,000 subscribers |
 | PUSH→PULL over TCP, large messages | 2.5 to 8 GB/s for 64 KB to 16 MB messages (noisy); 16 MB frames allocate half as much with `:maxmsgsize` set |
 
 ## Limitations
@@ -537,9 +543,6 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
   cover SBCL's 51-bit version only. The 16-bit version used on CCL and ECL is written
   the same way (fixed ladder, masked swaps, no bignums, no secret-dependent branches or
   indexes), but its compiled code has not been checked.
-- On each send, a PUB socket still glances at every peer's inbound queue for new
-  subscriptions (one unlocked length check per peer), so publishing cost still grows
-  slightly with the number of peers.
 
 ## License
 

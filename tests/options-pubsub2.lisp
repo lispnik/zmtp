@@ -1,5 +1,5 @@
 ;;;; tests/options-pubsub2.lisp -- PUB/SUB family options: :xpub-manual-last-value,
-;;;; :only-first-subscribe and :topics-count
+;;;; :only-first-subscribe, :topics-count, and subscriptions from one of many peers
 
 (in-package #:zmtp-tests)
 
@@ -241,3 +241,75 @@
   (with-ctx ()
     (signals zmtp:zmtp-error (ps2-topics (sock :push)))
     (signals zmtp:zmtp-error (setf (socket-option (sock :sub) :topics-count) 1))))
+
+;;; Subscriptions from one of many peers
+
+(defun ps2-subs (n ep &optional (prefix "idle-"))
+  "N SUB sockets connected to EP, each subscribed to its own topic."
+  (loop for i below n
+        collect (let ((s (sock :sub :subscribe (format nil "~A~D" prefix i))))
+                  (connect s ep)
+                  s)))
+
+(test pub-applies-a-subscription-from-one-of-many-peers-on-the-next-send
+  ;; Over inproc a subscribe reaches the publisher's queue before SUBSCRIBE
+  ;; returns, so the very next send must honour it, whichever peer it came from.
+  (dolist (type '(:pub :xpub))
+    (with-ctx ()
+      (let* ((pub (sock type)) (ep (bind-fresh pub :inproc))
+             (subs (ps2-subs 40 ep)))
+        (is (= 40 (ps2-topics pub)) "~A" type)
+        (loop for k in '(17 0 39 17 23 5)
+              for i from 0
+              do (let ((peer (nth k subs)))
+                   (subscribe peer "hot")
+                   (send pub (format nil "hot-~D" i))
+                   (is (equal (format nil "hot-~D" i) (ps2-recv-within peer 2000))
+                       "~A: peer ~D gets the message sent after its subscribe" type k)
+                   (unsubscribe peer "hot")
+                   (send pub (format nil "hot-~D-after" i))))
+        ;; Inproc sends land in the subscribers' queues before SEND returns.
+        (is (notany (lambda (s) (ignore-errors (recv s :dontwait t))) subs)
+            "~A: nothing sent after an unsubscribe arrived anywhere" type)
+        (is (= 40 (ps2-topics pub)) "~A" type)))))
+
+(test pub-applies-subscriptions-queued-before-bind-on-the-first-send
+  (dolist (type '(:pub :xpub))
+    (with-ctx ()
+      (let* ((ep (fresh-endpoint :inproc))
+             (subs (ps2-subs 5 ep "t"))
+             (pub (sock type)))
+        (bind pub ep)
+        (send pub "t3 first")
+        (is (equal "t3 first" (ps2-recv-within (nth 3 subs) 2000)) "~A" type)
+        (is (ps2-nothing-arrives-p (nth 2 subs)) "~A" type)))))
+
+(test xpub-passes-up-subscriptions-from-one-of-many-peers
+  (with-ctx ()
+    (let* ((xpub (sock :xpub)) (ep (bind-fresh xpub :inproc))
+           (subs (ps2-subs 30 ep)))
+      (dotimes (i 30)
+        (recv xpub))
+      (is (null (ignore-errors (recv xpub :dontwait t))))
+      (subscribe (nth 25 subs) "b")
+      (subscribe (nth 4 subs) "a")
+      (subscribe (nth 25 subs) "c")
+      ;; Each peer's subscriptions come up in the order it sent them.
+      (let ((got (loop repeat 3 collect (zmtp::octets-to-string (recv xpub) :start 1))))
+        (is (equal '("a" "b" "c") (sort (copy-list got) #'string<)))
+        (is (< (position "b" got :test #'equal) (position "c" got :test #'equal))))
+      (is (null (ignore-errors (recv xpub :dontwait t)))))))
+
+(test pub-ignores-subscriptions-from-a-peer-that-left-before-they-were-read
+  (dolist (type '(:pub :xpub))
+    (with-ctx ()
+      (let* ((pub (sock type)) (ep (bind-fresh pub :inproc))
+             (subs (ps2-subs 10 ep))
+             (gone (nth 6 subs)))
+        (is (= 10 (ps2-topics pub)) "~A" type)
+        (subscribe gone "late")         ; queued for PUB, not read yet
+        (close gone)
+        (is (wait-until (lambda () (= 9 (ps2-topics pub))))
+            "~A: neither its topic nor its late subscription remain" type)
+        (send pub "idle-3 x")
+        (is (equal "idle-3 x" (ps2-recv-within (nth 3 subs) 2000)) "~A" type)))))

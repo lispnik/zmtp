@@ -633,7 +633,13 @@ The option applies to one connect only, so it is cleared."
 
 (defclass pub-socket (socket)
   ((mtrie :initform (make-subs) :reader pub-mtrie)
-   (send-mark :initform 0 :type fixnum)))
+   (send-mark :initform 0 :type fixnum)
+   ;; Pipes whose inbound queue has gone from empty to non-empty since the last
+   ;; PROCESS-SUBSCRIPTIONS, newest first (possibly repeated, or since detached).
+   ;; Engines and inproc peers add to it through each queue's arrival hook, so a
+   ;; send looks at this one slot rather than at every peer's queue.
+   (arrivals :initform '())
+   (arrivals-mutex :initform (make-mutex "zmtp pub arrivals"))))
 
 ;; :xpub-manual: subscriptions from peers are only passed up; the application
 ;; applies them with SUBSCRIBE/UNSUBSCRIBE on the XPUB, which act on the pipe the
@@ -706,29 +712,55 @@ Returns T if the pipe's set changed."
   (let ((f (first msg)))
     (and (plusp (length f)) (<= (aref f 0) 1))))
 
+(defun pub-watch-pipe (s pipe)
+  "Have PIPE's inbound queue report arrivals to S (see the ARRIVALS slot)."
+  (mqueue-watch (pipe-in pipe)
+                (lambda ()
+                  (with-mutex ((slot-value s 'arrivals-mutex))
+                    (push pipe (slot-value s 'arrivals))))))
+
+(defun pub-unwatch-pipe (pipe)
+  (mqueue-watch (pipe-in pipe) nil))
+
+(defun pub-watched-p (pipe)
+  "Whether PIPE is attached to its PUB socket, which reads its inbound queue.
+(Set and cleared with the socket locked, as are the callers.)"
+  (and (mqueue-arrival-hook (pipe-in pipe)) t))
+
 (defun process-subscriptions (s)
-  "Consume subscribe/cancel messages that peers have sent to a PUB/XPUB socket."
-  (dolist (p (socket-pipes s))
-    ;; Reading the count without the queue's lock is safe: a message that lands
-    ;; just after the check is picked up on the next call, as it would have been
-    ;; had it arrived a moment later.
-    (unless (mqueue-empty-p (pipe-in p))
-     (loop
-      (multiple-value-bind (msg found) (mqueue-pop (pipe-in p))
-        (unless found (return))
-        (cond ((subscription-message-p msg)
-               (let ((f (first msg)))
-                 (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) msg)))
-              ;; :only-first-subscribe: a multipart message's first frame may be a
-              ;; subscribe or cancel; the frames after it go up as a plain message.
-              ((and (opt s :only-first-subscribe) (first-frame-subscription-p msg))
-               (let ((f (first msg)))
-                 (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) (list f)))
-               (when (typep s 'xpub-socket)
-                 (up-enqueue s (rest msg))))
-              ((typep s 'xpub-socket)
-               (up-enqueue s msg)))))))
+  "Consume subscribe/cancel messages that peers have sent to a PUB/XPUB socket.
+Only the pipes that reported an arrival are read, so this costs one check when
+nothing has arrived, however many peers there are."
+  ;; Reading ARRIVALS without its lock is safe: a pipe added just after the check
+  ;; is read on the next call, as it would have been had its message arrived a
+  ;; moment later.  A queue's hook runs before its reader is notified, so whoever
+  ;; that wakes sees the pipe here.
+  (when (slot-value s 'arrivals)
+    (dolist (p (nreverse (with-mutex ((slot-value s 'arrivals-mutex))
+                           (shiftf (slot-value s 'arrivals) '()))))
+      ;; A pipe added more than once is just found empty the second time; one
+      ;; detached since is left alone, as before when only attached pipes were read.
+      (when (pub-watched-p p)
+        (pub-read-pipe s p))))
   (reap-pipes s))
+
+(defun pub-read-pipe (s p)
+  "Read everything queued on P, applying subscriptions and passing messages up."
+  (loop
+    (multiple-value-bind (msg found) (mqueue-pop (pipe-in p))
+      (unless found (return))
+      (cond ((subscription-message-p msg)
+             (let ((f (first msg)))
+               (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) msg)))
+            ;; :only-first-subscribe: a multipart message's first frame may be a
+            ;; subscribe or cancel; the frames after it go up as a plain message.
+            ((and (opt s :only-first-subscribe) (first-frame-subscription-p msg))
+             (let ((f (first msg)))
+               (note-subscription s p (= (aref f 0) 1) (sub-octets f 1) (list f)))
+             (when (typep s 'xpub-socket)
+               (up-enqueue s (rest msg))))
+            ((typep s 'xpub-socket)
+             (up-enqueue s msg))))))
 
 (defun drop-pipe-subscriptions (s pipe)
   (let ((subs (pipe-subscriptions pipe))
@@ -802,7 +834,12 @@ up as PROCESS-SUBSCRIPTIONS would send them."
 (defmethod xpipe-lost ((s pub-socket) pipe)
   (discard-pending-subscriptions s pipe)
   (drop-pipe-subscriptions s pipe))
-(defmethod xdetach ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
+(defmethod xattach ((s pub-socket) pipe)
+  (pub-watch-pipe s pipe)
+  t)
+(defmethod xdetach ((s pub-socket) pipe)
+  (pub-unwatch-pipe pipe)
+  (drop-pipe-subscriptions s pipe))
 
 (defun next-send-mark (s)
   (setf (slot-value s 'send-mark)
