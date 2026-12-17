@@ -69,3 +69,20 @@
       (let ((l (find-if (lambda (e) (typep e 'zmtp::listener)) (zmtp::socket-endpoints pull))))
         (is (cloexec-p (zmtp::raw-fd (zmtp::listener-raw l))) "ipc listener")
         (is (cloexec-p (zmtp::wakeup-read-fd (zmtp::listener-wakeup l))) "wakeup pipe")))))
+
+;;; IPv6 sockets are dual-stack, as in libzmq, whatever the OS default.
+
+(test ipv6-listener-is-dual-stack
+  (if (not (ipv6-loopback-p))
+      (skip "No IPv6 loopback")
+      (with-ctx ()
+        (let* ((pull (sock :pull :ipv6 t))
+               (ep (bind pull "tcp://*:*"))
+               (l (find-if (lambda (e) (typep e 'zmtp::listener)) (zmtp::socket-endpoints pull)))
+               (fd (zmtp::raw-fd (zmtp::listener-raw l))))
+          (is (eql 0 (zmtp::getsockopt-int fd zmtp::+ipproto-ipv6+ zmtp::+ipv6-v6only+)))
+          ;; An IPv4 peer reaches the IPv6 wildcard.
+          (let ((push (sock :push)))
+            (connect push (format nil "tcp://127.0.0.1:~D" (endpoint-port-number ep)))
+            (send push "over v4")
+            (is (string= "over v4" (recv-string pull))))))))

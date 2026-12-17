@@ -109,6 +109,7 @@ releasing a lock this thread does not own."
 (defconstant +ipproto-tcp+ 6)
 (defconstant +ipproto-ipv6+ 41)
 (defconstant +tcp-nodelay+ 1)
+(defparameter +ipv6-v6only+ #+linux 26 #+(or darwin freebsd) 27 #-(or linux darwin freebsd) nil)
 (defconstant +shut-rdwr+ 2)
 (defconstant +f-getfd+ 1)
 (defconstant +f-setfd+ 2)
@@ -547,6 +548,10 @@ where the OS has a socket option for that.  Signals OS-ERROR."
                                   :int (if (eq family :local) 0 +ipproto-tcp+) :int)))
     (when (minusp fd) (os-fail "socket"))
     (close-on-failure (list fd) (lambda () (prepare-socket-fd fd)))
+    ;; Dual stack, as in libzmq: an IPv6 socket bound to :: takes IPv4 peers too
+    ;; (the OS default differs: FreeBSD's is IPv6 only).
+    (when (and (eq family :inet6) +ipv6-v6only+)
+      (setsockopt-int fd +ipproto-ipv6+ +ipv6-v6only+ 0))
     (%make-raw-socket fd family)))
 
 (defun adopt-raw-socket (fd family)
