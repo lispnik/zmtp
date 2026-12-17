@@ -277,6 +277,8 @@ without a domain, as in libzmq."
 
 (defclass curve-client (curve-mechanism)
   ((server-key :initarg :server-key)
+   (hello-key :initform nil
+              :documentation "box-beforenm(S, c'), for HELLO and WELCOME (one X25519).")
    (cn-server :initform nil)
    (cookie :initform nil)))
 
@@ -289,23 +291,24 @@ without a domain, as in libzmq."
 (defmethod mechanism-as-server-p ((m curve-server)) t)
 
 (defmethod mechanism-start ((m curve-client))
-  (with-slots (cn-public cn-secret server-key state) m
+  (with-slots (cn-public cn-secret server-key hello-key state) m
     (make-transient-keys m)
+    (setf hello-key (box-beforenm server-key cn-secret))
     (let* ((short (next-short-nonce m))
-           (hello-box (box (make-octets 64) (nonce "CurveZMQHELLO---" short) server-key cn-secret)))
+           (hello-box (secretbox (make-octets 64) (nonce "CurveZMQHELLO---" short) hello-key)))
       (setf state :expect-welcome)
       (list (make-command "HELLO" (octets 1 0) (make-octets 72) cn-public short hello-box)))))
 
 (defmethod mechanism-process ((m curve-client) body)
-  (with-slots (state cn-secret cn-public cn-server cookie precom server-key
+  (with-slots (state cn-secret cn-public cn-server cookie precom server-key hello-key
                public-key secret-key peer-nonce) m
     (ecase state
       (:expect-welcome
        (let ((data (expect-command body "WELCOME")))
          (unless (= (length data) 160)
            (handshake-fail "Malformed WELCOME (~D octets)" (length data)))
-         (let ((plain (box-open (sub-octets data 16) (nonce "WELCOME-" (sub-octets data 0 16))
-                                server-key cn-secret)))
+         (let ((plain (secretbox-open (sub-octets data 16) (nonce "WELCOME-" (sub-octets data 0 16))
+                                      hello-key)))
            (unless plain
              (handshake-fail "Cannot open WELCOME box (wrong server key?)"))
            (setf cn-server (sub-octets plain 0 32)
@@ -351,22 +354,26 @@ without a domain, as in libzmq."
            (handshake-fail "Unsupported CURVE version ~D.~D" (aref data 0) (aref data 1)))
          (let* ((client-transient (sub-octets data 74 106))
                 (short (sub-octets data 106 114))
-                (plain (box-open (sub-octets data 114 194) (nonce "CurveZMQHELLO---" short)
-                                 client-transient secret-key)))
-           (unless (and plain (every #'zerop plain))
-             (handshake-fail "Cannot open HELLO box (client has wrong server key?)"))
-           (setf cn-client client-transient
-                 peer-nonce (u64be short 0))
-           (make-transient-keys m)
-           (setf cookie-key (random-octets 32))
-           (let* ((cookie-nonce (random-octets 16))
-                  (cookie-box (secretbox (concat-octets cn-client cn-secret)
-                                         (nonce "COOKIE--" cookie-nonce) cookie-key))
-                  (welcome-nonce (random-octets 16))
-                  (welcome-box (box (concat-octets cn-public cookie-nonce cookie-box)
-                                    (nonce "WELCOME-" welcome-nonce) cn-client secret-key)))
-             (setf state :expect-initiate)
-             (values (list (make-command "WELCOME" welcome-nonce welcome-box)) nil)))))
+                ;; HELLO's box and WELCOME's box share the key X25519(s, C').
+                (key (box-beforenm client-transient secret-key)))
+           (unwind-protect
+                (let ((plain (secretbox-open (sub-octets data 114 194)
+                                             (nonce "CurveZMQHELLO---" short) key)))
+                  (unless (and plain (every #'zerop plain))
+                    (handshake-fail "Cannot open HELLO box (client has wrong server key?)"))
+                  (setf cn-client client-transient
+                        peer-nonce (u64be short 0))
+                  (make-transient-keys m)
+                  (setf cookie-key (random-octets 32))
+                  (let* ((cookie-nonce (random-octets 16))
+                         (cookie-box (secretbox (concat-octets cn-client cn-secret)
+                                                (nonce "COOKIE--" cookie-nonce) cookie-key))
+                         (welcome-nonce (random-octets 16))
+                         (welcome-box (secretbox (concat-octets cn-public cookie-nonce cookie-box)
+                                                 (nonce "WELCOME-" welcome-nonce) key)))
+                    (setf state :expect-initiate)
+                    (values (list (make-command "WELCOME" welcome-nonce welcome-box)) nil)))
+             (fill key 0)))))
       (:expect-initiate
        (let ((data (expect-command body "INITIATE")))
          (unless (>= (length data) (+ 96 8 16 128))
