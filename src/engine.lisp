@@ -23,6 +23,9 @@
   (out-fd -1)                           ; the dup() the output stream owns
   (lock (make-mutex "zmtp conn"))
   (closed nil)
+  ;; NIL while a writer thread may be using OUT; :EXITED once it has stopped;
+  ;; :CLOSES-OUT when it did not stop in time and must close OUT itself on exit.
+  (writer-state nil)
   (peer-address ""))
 
 (defun peer-address-string (raw)
@@ -50,26 +53,46 @@
     (unless (conn-closed conn)
       (ignore-errors (raw-shutdown (conn-raw conn))))))
 
+(defun close-fd-stream (stream fd)
+  "Close STREAM, which owns FD.  Returns NIL, or an errno (possibly 0) on failure."
+  (handler-case (progn (cl:close stream :abort t) nil)
+    (error ()
+      ;; Some Lisps (ECL, after a write to a closed peer failed) signal here
+      ;; without closing the descriptor: close it.
+      (prog1 (errno)
+        #+ecl (sys-close fd)
+        #-ecl fd))))
+
 (defun conn-close (conn)
-  "Close CONN's fds.  Returns NIL, or an errno (possibly 0 when unknown) if closing
-one of them failed."
+  "Close CONN's fds (the output one is left to the writer thread if it has been
+handed over, see CONN-LEAVE-OUT-TO-WRITER).  Returns NIL, or an errno (possibly
+0 when unknown) if closing one of them failed."
   (with-mutex ((conn-lock conn))
     (unless (conn-closed conn)
       (setf (conn-closed conn) t)
       (ignore-errors (raw-shutdown (conn-raw conn)))
       ;; The streams close the fds; the raw socket must not close them again.
       (setf (raw-socket-closed (conn-raw conn)) t)
-      (let ((failed nil))
-        (loop for stream in (list (conn-out conn) (conn-in conn))
-              for fd in (list (conn-out-fd conn) (raw-fd (conn-raw conn)))
-              do (handler-case (cl:close stream :abort t)
-                   (error ()
-                     ;; Some Lisps (ECL, after a write to a closed peer failed)
-                     ;; signal here without closing the descriptor: close it.
-                     (setf failed (or failed (errno)))
-                     #+ecl (sys-close fd)
-                     #-ecl fd)))
-        failed))))
+      (let ((out-failed (unless (eq (conn-writer-state conn) :closes-out)
+                          (close-fd-stream (conn-out conn) (conn-out-fd conn))))
+            (in-failed (close-fd-stream (conn-in conn) (raw-fd (conn-raw conn)))))
+        (or out-failed in-failed)))))
+
+(defun conn-leave-out-to-writer (conn)
+  "The writer thread did not stop in time: rather than close the output fd under
+it (its number could be reused by a new connection while it still writes), let
+it close that fd as it exits.  Returns T if handed over, NIL if it already exited."
+  (with-mutex ((conn-lock conn))
+    (unless (eq (conn-writer-state conn) :exited)
+      (setf (conn-writer-state conn) :closes-out)
+      t)))
+
+(defun conn-writer-exited (conn)
+  "Called by the writer thread as it ends."
+  (with-mutex ((conn-lock conn))
+    (when (eq (conn-writer-state conn) :closes-out)
+      (close-fd-stream (conn-out conn) (conn-out-fd conn)))
+    (setf (conn-writer-state conn) :exited)))
 
 ;;; Engine
 
@@ -447,7 +470,8 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
                                 (error (c) (debug-log "writer: ~A" c))
                                 ;; See ENGINE-RUN.
                                 (storage-condition (c) (debug-log "writer: ~A" c)))
-                           (engine-stop e))))))
+                           (engine-stop e)
+                           (conn-writer-exited (engine-conn e)))))))
 
 (defun engine-run (e)
   "Run the connection on the calling thread until it ends.  Returns T if the handshake completed."
@@ -483,8 +507,10 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
            ;; Only here, at the top of the engine's own threads, is that safe to do.
            (storage-condition (c) (debug-log "reader: ~A" c)))
       (engine-stop e)
-      (when (engine-writer e)
-        (join-thread-within (engine-writer e) 5))
+      (let ((writer (engine-writer e)))
+        (when (and writer (not (join-thread-within writer 5)))
+          (debug-log "writer did not stop; it will close its fd itself")
+          (conn-leave-out-to-writer (engine-conn e))))
       (let ((errno (conn-close (engine-conn e))))
         (when errno
           (engine-event e :close-failed errno)))

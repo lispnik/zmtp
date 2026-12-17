@@ -259,3 +259,36 @@ of the original and NAME's arguments."
         (connect push ep)
         (send push "still serving")
         (is (string= "still serving" (recv-string pull)))))))
+
+(defun fd-open-p (fd)
+  (handler-case (progn (zmtp::sys-close (zmtp::sys-dup fd)) t)
+    (zmtp::os-error () nil)))
+
+(test stuck-writer-closes-its-own-fd
+  ;; When the writer thread outlives the join timeout, the reader closes only its
+  ;; own fd; the writer's is closed by the writer as it exits, so its number
+  ;; can't be handed to a new connection while the writer may still write to it.
+  (flet ((connected-conn ()
+           (multiple-value-bind (listener port) (tcp-listen)
+             (let* ((client (tcp-connect #(127 0 0 1) port))
+                    (server (raw-accept-wait listener)))
+               (raw-close listener)
+               (values (zmtp::make-conn server) client)))))
+    (multiple-value-bind (conn client) (connected-conn)
+      (let ((in-fd (zmtp::raw-fd (zmtp::conn-raw conn)))
+            (out-fd (zmtp::conn-out-fd conn)))
+        (is-true (zmtp::conn-leave-out-to-writer conn))
+        (zmtp::conn-close conn)
+        (is (not (fd-open-p in-fd)) "the reader's fd is closed")
+        (is (fd-open-p out-fd) "the writer's fd is left open")
+        (zmtp::conn-writer-exited conn)
+        (is (not (fd-open-p out-fd)) "the writer closed it")
+        (raw-close client)))
+    ;; A writer that already ended can't take it over: CONN-CLOSE closes both.
+    (multiple-value-bind (conn client) (connected-conn)
+      (let ((out-fd (zmtp::conn-out-fd conn)))
+        (zmtp::conn-writer-exited conn)
+        (is-false (zmtp::conn-leave-out-to-writer conn))
+        (zmtp::conn-close conn)
+        (is (not (fd-open-p out-fd)))
+        (raw-close client)))))
