@@ -785,7 +785,23 @@ subscription was last received (nothing if there is none, as in libzmq)."
            (mqueue-push (pipe-out pipe) (list (to-octets welcome)) :force t))
          t)))
 
-(defmethod xpipe-lost ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
+(defun discard-pending-subscriptions (s pipe)
+  "Take what PIPE's peer sent and S has not read yet out of PIPE: subscribes and
+cancels are dropped (that peer is gone, so they must not be applied later; a
+connect-side pipe gets no XDETACH to undo them), and an XPUB's plain messages go
+up as PROCESS-SUBSCRIPTIONS would send them."
+  (let ((xpub (typep s 'xpub-socket)))
+    (loop
+      (multiple-value-bind (msg found) (mqueue-pop (pipe-in pipe))
+        (unless found (return))
+        (cond ((subscription-message-p msg))
+              ((and (opt s :only-first-subscribe) (first-frame-subscription-p msg))
+               (when xpub (up-enqueue s (rest msg))))
+              (xpub (up-enqueue s msg)))))))
+
+(defmethod xpipe-lost ((s pub-socket) pipe)
+  (discard-pending-subscriptions s pipe)
+  (drop-pipe-subscriptions s pipe))
 (defmethod xdetach ((s pub-socket) pipe) (drop-pipe-subscriptions s pipe))
 
 (defun next-send-mark (s)

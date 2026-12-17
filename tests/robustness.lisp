@@ -177,3 +177,23 @@
         (is (eq :terminated result))
         ;; The message waits on the frontend instead.
         (is (string= "stuck" (recv-string front)))))))
+
+;;; Subscriptions from a connection that is gone
+
+(test xpub-drops-unread-subscriptions-of-a-lost-connection
+  (with-ctx ()
+    (let* ((sub (sock :sub)) (ep (bind-fresh sub :tcp))
+           (xpub (sock :xpub :reconnect-ivl 10000)))
+      (connect xpub ep)
+      (subscribe sub "a")
+      ;; The subscribe has arrived but the XPUB has not read it yet.
+      (is (wait-until (lambda ()
+                        (zmtp::with-socket-lock (xpub)
+                          (some (lambda (p) (not (zmtp::mqueue-empty-p (zmtp::pipe-in p))))
+                                (zmtp::socket-pipes xpub))))))
+      (close sub)
+      (is (wait-until (lambda ()
+                        (zmtp::with-socket-lock (xpub)
+                          (notany #'zmtp::pipe-connected (zmtp::socket-pipes xpub))))))
+      (is (= 0 (socket-option xpub :topics-count)))
+      (signals zmtp:again (recv xpub :dontwait t)))))
