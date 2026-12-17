@@ -278,7 +278,10 @@ resumed for the time that remains."
                          (max 0 (ceiling (* 1000 (- deadline (get-internal-real-time)))
                                          internal-time-units-per-second))
                          -1))
-               (result (cffi:foreign-funcall "poll" :pointer buf :unsigned-int n :int wait :int)))
+               (result (cffi:foreign-funcall "poll" :pointer buf
+                                            ;; nfds_t
+                                            #+linux :unsigned-long #-linux :unsigned-int n
+                                            :int wait :int)))
           (cond ((>= result 0)
                  (return (loop for i below n
                                collect (cffi:mem-ref buf :unsigned-short (+ (* 8 i) 6)))))
