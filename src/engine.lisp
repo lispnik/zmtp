@@ -444,7 +444,9 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
                        (lambda ()
                          (unwind-protect
                               (handler-case (engine-writer-loop e)
-                                (error (c) (debug-log "writer: ~A" c)))
+                                (error (c) (debug-log "writer: ~A" c))
+                                ;; See ENGINE-RUN.
+                                (storage-condition (c) (debug-log "writer: ~A" c)))
                            (engine-stop e))))))
 
 (defun engine-run (e)
@@ -475,7 +477,11 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
                      (engine-event e :handshake-succeeded)
                      (engine-read-loop e))))
            (end-of-file () nil)
-           (error (c) (debug-log "reader: ~A" c)))
+           (error (c) (debug-log "reader: ~A" c))
+           ;; Out of memory (not an ERROR): take this connection down, which
+           ;; drops what it holds, rather than leave the thread to the debugger.
+           ;; Only here, at the top of the engine's own threads, is that safe to do.
+           (storage-condition (c) (debug-log "reader: ~A" c)))
       (engine-stop e)
       (when (engine-writer e)
         (join-thread-within (engine-writer e) 5))

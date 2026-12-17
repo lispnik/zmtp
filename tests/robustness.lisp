@@ -230,3 +230,32 @@ of the original and NAME's arguments."
                    (when closed
                      (is (null (read-byte st nil nil))))))
             (close-raw-stream st)))))))
+
+(test storage-condition-closes-only-the-connection
+  ;; Running out of memory is a STORAGE-CONDITION, not an ERROR.  In an engine
+  ;; thread it must take that connection down, not the thread (or the image)
+  ;; into the debugger; the socket carries on.
+  (with-ctx ()
+    (let* ((pull (sock :pull)) (ep (bind-fresh pull :tcp)))
+      (with-redefined-function (zmtp::parse-command
+                                (lambda (orig body)
+                                  (multiple-value-bind (name data) (funcall orig body)
+                                    (if (string= name "BOOM")
+                                        (error 'storage-condition)
+                                        (values name data)))))
+        (multiple-value-bind (st raw) (raw-null-peer ep :push)
+          (unwind-protect
+               (progn
+                 (raw-peer-read-greeting st)
+                 (zmtp::write-frame st (zmtp::make-command "BOOM") :command t)
+                 (finish-output st)
+                 (let ((closed (read-available-p raw 2000)))
+                   (is-true closed)
+                   (when closed
+                     (is (null (ignore-errors
+                                (loop (unless (read-byte st nil nil) (return nil)))))))))
+            (close-raw-stream st))))
+      (let ((push (sock :push)))
+        (connect push ep)
+        (send push "still serving")
+        (is (string= "still serving" (recv-string pull)))))))
