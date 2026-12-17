@@ -289,3 +289,29 @@
                  (raw-close raw)))
              (is (not (file-exists-p path)) "no ipc file is left"))
         (zmtp::sys-unlink path)))))
+
+;;; Writing to a peer that has gone is an error, not a fatal SIGPIPE (Linux has no
+;;; SO_NOSIGPIPE, and a pipe raises SIGPIPE everywhere).
+
+(test write-to-a-closed-pipe-is-an-error-not-a-signal
+  (multiple-value-bind (r w) (zmtp::sys-pipe)
+    (zmtp::sys-close r)
+    (let* ((out (zmtp::make-fd-output-stream w))
+           (results '())
+           (thread (bt2:make-thread
+                    (lambda ()
+                      (push (handler-case (zmtp::sys-write w (octet-buffer 1))
+                              (zmtp::os-error (c) (zmtp::os-error-errno c)))
+                            results)
+                      (push (handler-case (progn (write-byte 1 out) (finish-output out) :written)
+                              (error () :stream-error))
+                            results)
+                      (sleep 0.2)
+                      (push :survived results))
+                    :name "writer")))
+      (unwind-protect
+           (progn
+             (is (zmtp::join-thread-within thread 5))
+             (is (equal (list :survived :stream-error 32) results)))
+        (handler-case (cl:close out :abort t)
+          (error () (zmtp::sys-close w)))))))
