@@ -66,3 +66,40 @@
                (let ((elapsed (- (zmtp::now-ms) start)))
                  (is (<= 250 elapsed 2000) "dropped after ~~300 ms, not ~D ms" elapsed)))
           (close-raw-stream st))))))
+
+;;; Option values libzmq gives a special meaning
+
+(test handshake-ivl-zero-disables-the-limit
+  ;; libzmq: 0 means no handshake time limit (it used to fail every handshake at once).
+  (with-ctx ()
+    (let* ((a (sock :pair :handshake-ivl 0)) (ep (bind-fresh a :tcp))
+           (b (sock :pair :handshake-ivl 0)))
+      (connect b ep)
+      (send b "x")
+      (is (string= "x" (recv-string a)))))
+  ;; ... so a silent peer is not dropped for it.
+  (with-ctx ()
+    (let* ((a (sock :pair :handshake-ivl 0)) (ep (bind-fresh a :tcp)))
+      (multiple-value-bind (st raw) (raw-tcp-client ep)
+        (unwind-protect
+             (progn (raw-peer-read-greeting st)
+                    (is (not (read-available-p raw 400)) "still open, nothing sent"))
+          (close-raw-stream st))))))
+
+(test heartbeat-timeout-minus-one-means-the-interval
+  ;; libzmq's default :heartbeat-timeout is -1, "use :heartbeat-ivl".
+  (with-ctx ()
+    (let* ((a (sock :pair :heartbeat-ivl 50 :heartbeat-timeout -1)) (ep (bind-fresh a :tcp))
+           (b (sock :pair :heartbeat-ivl 50 :heartbeat-timeout 0))
+           (mon (monitored b)))
+      (connect b ep)
+      (send b "x")
+      (is (string= "x" (recv-string a)))
+      (sleep 0.5)
+      (send a "still here")
+      (is (string= "still here" (recv-string b)))
+      (let ((events (mapcar #'first (loop for ev = (handler-case (multiple-value-list (zmtp:recv-event mon :dontwait t))
+                                                      (zmtp:again () nil))
+                                          while ev collect ev))))
+        (is (member :handshake-succeeded events))
+        (is (not (member :disconnected events)) "never dropped: ~S" events)))))

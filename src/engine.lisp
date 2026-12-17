@@ -267,7 +267,18 @@ the ZAP handler's metadata (as zmq_msg_gets reports them)."
     (and ivl (plusp ivl) (>= (engine-peer-minor e) 1) (not (engine-raw-p e)) ivl)))
 
 (defun engine-heartbeat-timeout (e)
-  (or (engine-opt e :heartbeat-timeout) (engine-heartbeat-ivl e)))
+  "The :heartbeat-timeout, or (when unset or not positive, as libzmq's default -1)
+the heartbeat interval."
+  (let ((timeout (engine-opt e :heartbeat-timeout)))
+    (if (and (integerp timeout) (plusp timeout))
+        timeout
+        (engine-heartbeat-ivl e))))
+
+(defun engine-handshake-deadline (e)
+  "When the handshake must be done by, or NIL: :handshake-ivl 0 (or less) disables
+the limit, as in libzmq."
+  (let ((ivl (engine-opt e :handshake-ivl)))
+    (and (integerp ivl) (plusp ivl) (deadline-after ivl))))
 
 (defun engine-timer-deadline (e)
   "When ENGINE-CHECK-TIMERS next has something to do (absolute ms), or NIL.  Once
@@ -369,7 +380,7 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
     ;; Phase 1: handshake watchdog.
     (let ((ok (with-signaler-locked (sig)
                 (signaler-wait sig (lambda () (or (engine-stopping e) (eq (engine-state e) :active)))
-                               (deadline-after (engine-opt e :handshake-ivl))))))
+                               (engine-handshake-deadline e)))))
       (unless ok
         (error 'protocol-error :message "Handshake timeout"))
       (when (engine-stopping e)
