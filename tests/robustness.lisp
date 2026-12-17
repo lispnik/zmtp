@@ -234,3 +234,38 @@
       ;; With descriptors again, the session reconnects.
       (send push "reconnected")
       (is (string= "reconnected" (recv-string pull))))))
+
+;;; An ipc connect that cannot complete must not keep the socket's thread from ending.
+
+(defun session-threads-alive (ctx)
+  (remove-if-not (lambda (th) (and (zmtp::thread-alive-p th)
+                                   (search "session" (zmtp::thread-name th))))
+                 (zmtp::context-threads ctx)))
+
+(test ipc-connect-to-a-full-backlog-is-cancelled-by-close
+  (let* ((path (format nil "/tmp/zmtp-test-full-~D-~D.sock" (getpid) (incf *counter*)))
+         (listener (zmtp::make-raw-socket :local))
+         (fillers '()))
+    (unwind-protect
+         (progn
+           (zmtp::raw-bind listener (zmtp::make-sockaddr-un path))
+           (zmtp::raw-listen listener 1)
+           ;; Fill the backlog of a listener that never accepts.  Linux then makes a
+           ;; blocking connect wait (a non-blocking one fails with EAGAIN); macOS
+           ;; refuses.
+           (loop repeat 50
+                 do (let ((raw (zmtp::make-raw-socket :local)))
+                      (push raw fillers)
+                      (zmtp::raw-nonblocking raw t)
+                      (unless (zmtp::raw-connect raw (zmtp::make-sockaddr-un path))
+                        (return))))
+           (with-ctx ()
+             (let ((push (sock :push :reconnect-ivl 50)))
+               (connect push (format nil "ipc://~A" path))
+               (sleep 0.3)
+               (close push)
+               (is (wait-until (lambda () (null (session-threads-alive *ctx*))) :timeout 2000)
+                   "the connecting thread ended"))))
+      (mapc #'raw-close fillers)
+      (raw-close listener)
+      (zmtp::sys-unlink path))))

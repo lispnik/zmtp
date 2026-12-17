@@ -138,51 +138,77 @@ systems without such an option it is ignored."
 (defvar *connect-endpoint* ""
   "The endpoint a session is connecting to, for the :connect-delayed event.")
 
+(defun connect-failed (errno what)
+  (error (if (eql errno +econnrefused+) 'connection-refused 'host-unreachable)
+         :errno errno
+         :message (format nil "~A: ~A" what (if errno (strerror errno) "failed"))))
+
+(defun nonblocking-connect (s raw sockaddr stopped-p what)
+  "Connect the non-blocking RAW to SOCKADDR.  Waits for a connect under way until it
+completes, STOPPED-P returns true (signalling SOCKET-CLOSED) or :connect-timeout ms
+pass (0: only when the OS gives up).  Failures signal CONNECTION-REFUSED or
+HOST-UNREACHABLE, with WHAT in the message."
+  (multiple-value-bind (done errno) (raw-connect raw sockaddr)
+    (unless done
+      ;; A connect interrupted by a signal goes on in the background, like one in
+      ;; progress.  Anything else failed, including EAGAIN (Linux, when a unix
+      ;; socket's listen backlog is full): the caller retries later, as libzmq does.
+      (unless (or (eql errno +einprogress+) (eql errno +eintr+))
+        (connect-failed errno what))
+      (socket-event s :connect-delayed errno *connect-endpoint*)
+      (let* ((fd (raw-fd raw))
+             (timeout (opt s :connect-timeout))
+             (deadline (and timeout (plusp timeout) (+ (now-ms) timeout))))
+        (loop
+          (when (funcall stopped-p)
+            (error 'socket-closed :message "Connect cancelled"))
+          (when (and deadline (>= (now-ms) deadline))
+            (error 'host-unreachable
+                   :message (format nil "connect timed out after ~D ms" timeout)))
+          (when (wait-fd fd :output 0.1)
+            (return)))
+        (let ((err (getsockopt-int fd +sol-socket+ +so-error+)))
+          (unless (eql err 0)
+            (connect-failed err what)))))))
+
 (defun tcp-connect (s address scope-id port stopped-p)
   "Connect a fresh TCP socket to ADDRESS:PORT.  The connect runs in non-blocking mode,
 so it gives up when STOPPED-P returns true or after :connect-timeout ms (0: only when
 the OS does).  Returns the connected RAW-SOCKET."
-  (let* ((raw (make-tcp-socket address))
-         (fd (raw-fd raw))
-         (ok nil))
-    (flet ((fail (fmt &rest args)
-             (error 'host-unreachable :message (apply #'format nil fmt args)))
-           (fail-errno (errno)
-             (error (if (eql errno +econnrefused+) 'connection-refused 'host-unreachable)
-                    :errno errno
-                    :message (format nil "connect: ~A" (if errno (strerror errno) "failed")))))
-      (unwind-protect
-           (progn
-             ;; Buffer sizes before the SYN, so the window scale reflects :rcvbuf.
-             (apply-buffer-and-tos-options s raw)
-             (apply-bindtodevice s raw)
-             (apply-tcp-maxrt s raw)
-             (raw-nonblocking raw t)
-             (multiple-value-bind (done errno) (raw-connect raw (make-sockaddr address port scope-id))
-               (unless done
-                 (unless (eql errno +einprogress+)
-                   (fail-errno errno))
-                 (socket-event s :connect-delayed errno *connect-endpoint*)
-                 (let* ((timeout (opt s :connect-timeout))
-                        (deadline (and timeout (plusp timeout) (+ (now-ms) timeout))))
-                   (loop
-                     (when (funcall stopped-p)
-                       (error 'socket-closed :message "Connect cancelled"))
-                     (when (and deadline (>= (now-ms) deadline))
-                       (fail "connect timed out after ~D ms" timeout))
-                     (when (wait-fd fd :output 0.1)
-                       (return))))
-                 (let ((err (getsockopt-int fd +sol-socket+ +so-error+)))
-                   (unless (eql err 0)
-                     (fail-errno err)))))
-             (raw-nonblocking raw nil)
-             ;; Again, as macOS resets the buffer sizes when the connection is set up.
-             (apply-buffer-and-tos-options s raw)
-             (apply-tcp-options s raw)
-             (setf ok t)
-             raw)
-        (unless ok
-          (raw-close raw))))))
+  (let ((raw (make-tcp-socket address))
+        (ok nil))
+    (unwind-protect
+         (progn
+           ;; Buffer sizes before the SYN, so the window scale reflects :rcvbuf.
+           (apply-buffer-and-tos-options s raw)
+           (apply-bindtodevice s raw)
+           (apply-tcp-maxrt s raw)
+           (raw-nonblocking raw t)
+           (nonblocking-connect s raw (make-sockaddr address port scope-id) stopped-p "connect")
+           (raw-nonblocking raw nil)
+           ;; Again, as macOS resets the buffer sizes when the connection is set up.
+           (apply-buffer-and-tos-options s raw)
+           (apply-tcp-options s raw)
+           (setf ok t)
+           raw)
+      (unless ok
+        (raw-close raw)))))
+
+(defun ipc-connect (s path stopped-p)
+  "Connect a fresh unix-domain socket to PATH, like TCP-CONNECT."
+  (let ((raw (make-raw-socket :local))
+        (ok nil))
+    (unwind-protect
+         (progn
+           (apply-buffer-and-tos-options s raw)
+           (raw-nonblocking raw t)
+           (nonblocking-connect s raw (make-sockaddr-un path) stopped-p
+                                (format nil "connect ~A" path))
+           (raw-nonblocking raw nil)
+           (setf ok t)
+           raw)
+      (unless ok
+        (raw-close raw)))))
 
 (defun tcp-bind (raw address scope-id port endpoint)
   "Bind RAW to ADDRESS:PORT, signalling ADDRESS-IN-USE or INVALID-ARGUMENT."
@@ -407,20 +433,7 @@ connection is made through that SOCKS5 proxy."
                  (unless ok
                    (raw-close raw))))))))
     (:ipc
-     (let ((raw (make-raw-socket :local))
-           (ok nil))
-       (unwind-protect
-            (progn
-              (apply-buffer-and-tos-options s raw)
-              (multiple-value-bind (done errno) (raw-connect-blocking raw (make-sockaddr-un (second address)))
-                (unless done
-                  (error (if (eql errno +econnrefused+) 'connection-refused 'host-unreachable)
-                         :errno errno
-                         :message (format nil "connect ~A: ~A" (second address) (strerror errno)))))
-              (setf ok t)
-              raw)
-         (unless ok
-           (raw-close raw)))))))
+     (ipc-connect s (second address) stopped-p))))
 
 (defun register-endpoint (s ep)
   "Record EP on S; if S was closed meanwhile, stop EP and signal."
