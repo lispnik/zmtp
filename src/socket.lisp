@@ -425,19 +425,34 @@ Returns a fresh copy, or signals INVALID-ARGUMENT."
 
 ;;; Core send / recv
 
+(defun send-message-locked (s frames dontwait)
+  "With S locked, hand the message made of the frames buffered by SEND :MORE
+followed by FRAMES (octet vectors) to S's pattern, waiting as SEND does.  The
+buffer is emptied once the message is taken.  If AGAIN is signalled (DONTWAIT,
+or :sndtimeo expired) the buffer is left as it was, so the caller may retry the
+same final frame(s); on any other error it is discarded, so no stale frames are
+put in front of the next message."
+  (let ((msg (append (reverse (socket-send-buffer s)) frames)))
+    (handler-bind ((error (lambda (c)
+                            (unless (typep c 'again)
+                              (setf (socket-send-buffer s) '())))))
+      (socket-wait s (lambda () (xsend s msg)) dontwait (opt s :sndtimeo)))
+    (setf (socket-send-buffer s) '())
+    t))
+
 (defun send (s data &key more dontwait)
   "Send one frame.  DATA is an octet vector, string (UTF-8) or NIL.  With MORE the
 frame is held until the final frame of the message is sent.  Signals AGAIN when
-the message cannot be queued (DONTWAIT, or :sndtimeo expired); the final frame
-can then be retried."
+the message cannot be queued (DONTWAIT, or :sndtimeo expired); the frames sent
+with MORE are then kept, and the final frame can be retried (as with libzmq).
+Any other error on the final frame (e.g. HOST-UNREACHABLE, FSM-ERROR) discards
+the whole message, frames sent with MORE included."
   (let ((frame (to-octets data)))
     (with-socket-lock (s)
       (check-socket s)
       (if more
           (push frame (socket-send-buffer s))
-          (let ((msg (reverse (cons frame (socket-send-buffer s)))))
-            (socket-wait s (lambda () (xsend s msg)) dontwait (opt s :sndtimeo))
-            (setf (socket-send-buffer s) '())))
+          (send-message-locked s (list frame) dontwait))
       t)))
 
 (defun recv-into (s buffer &key (start 0) end dontwait)

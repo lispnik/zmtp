@@ -81,12 +81,15 @@ in the background and messages queue meanwhile."
     (values (octets-to-string frame) more)))
 
 (defun send-multipart (s frames &key dontwait)
-  "Send FRAMES (strings or octet vectors) as one message."
+  "Send FRAMES (strings or octet vectors) as one message, all or nothing: on any
+error (AGAIN included) none of FRAMES has been sent or kept, so the call can
+simply be repeated.  Frames already given to SEND with :MORE go in front."
   (when (null frames)
     (zerror 'invalid-argument "Empty message"))
-  (loop for (frame . rest) on frames
-        do (send s frame :more (and rest t) :dontwait dontwait))
-  t)
+  (let ((octets (mapcar #'to-octets frames)))
+    (with-socket-lock (s)
+      (check-socket s)
+      (send-message-locked s octets dontwait))))
 
 (defun recv-multipart (s &key dontwait)
   "Receive all frames of the next message as a list of octet vectors."
