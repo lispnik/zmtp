@@ -151,12 +151,18 @@ it close that fd as it exits.  Returns T if handed over, NIL if it already exite
       (error 'handshake-error :message (format nil "~A socket takes no further peer now" (socket-type s))))
     (write-sequence (make-greeting (mechanism-name m) (mechanism-as-server-p m)) out)
     (finish-output out)
-    (multiple-value-bind (major minor mechanism) (parse-greeting (funcall reader +greeting-size+))
+    (multiple-value-bind (major minor mechanism as-server) (parse-greeting (funcall reader +greeting-size+))
       (declare (ignore major))
       (setf (engine-peer-minor e) minor)
       (unless (string= mechanism (mechanism-name m))
         (error 'handshake-error :message (format nil "Security mechanism mismatch: we use ~A, peer uses ~A"
-                                                 (mechanism-name m) mechanism))))
+                                                 (mechanism-name m) mechanism)))
+      ;; RFC 24/26: two servers can't talk; fail now rather than wait out
+      ;; :handshake-ivl.  libzmq never sets the as-server bit (and ignores it),
+      ;; so a clear bit proves nothing and only a second server is rejected;
+      ;; NULL has no roles.
+      (when (and as-server (mechanism-as-server-p m))
+        (error 'handshake-error :message (format nil "~A peer is a server too" mechanism))))
     (handler-bind ((handshake-error
                      (lambda (c)
                        (when (handshake-error-reply c)

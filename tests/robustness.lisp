@@ -292,3 +292,31 @@ of the original and NAME's arguments."
         (zmtp::conn-close conn)
         (is (not (fd-open-p out-fd)))
         (raw-close client)))))
+
+;;; Greeting
+
+(test two-plain-servers-fail-at-once
+  ;; Both sides PLAIN servers: each would wait for a HELLO until :handshake-ivl.
+  (with-ctx ()
+    (let* ((a (sock :pair :plain-server t)) (ep (bind-fresh a :tcp))
+           (b (sock :pair :plain-server t :reconnect-ivl 10000))
+           (mon (monitored b))
+           (start (zmtp::now-ms)))
+      (connect b ep)
+      (is (eq :handshake-failed-protocol
+              (first (car (last (events-until mon :handshake-failed-protocol))))))
+      (is (< (- (zmtp::now-ms) start) 3000)))))
+
+(test plain-server-accepts-a-client-greeting-without-the-role-bit
+  ;; libzmq's greeting never sets as-server; a client's is clear anyway.  Our
+  ;; PLAIN server must go on to wait for HELLO, not reject it.
+  (with-ctx ()
+    (let* ((a (sock :pair :plain-server t)) (ep (bind-fresh a :tcp)))
+      (multiple-value-bind (st raw) (raw-tcp-client ep)
+        (unwind-protect
+             (progn
+               (write-sequence (zmtp::make-greeting "PLAIN" nil) st)
+               (finish-output st)
+               (raw-peer-read-greeting st)
+               (is (not (read-available-p raw 400)) "still waiting for HELLO"))
+          (close-raw-stream st))))))
