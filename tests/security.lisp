@@ -114,3 +114,66 @@ Returns (values server-events client-events), each a list of event keywords."
   (multiple-value-bind (server client) (inproc-zap-events (zap-reply "200" :version (octs 255 254)))
     (is (member :handshake-failed-auth server))
     (is (member :handshake-failed-auth client))))
+
+;;; Secret key material is zeroed once used, on failure, and by MECHANISM-WIPE
+
+(defun zeroed-p (v) (and v (every #'zerop v)))
+
+(test curve-handshake-wipes-transient-secrets
+  (multiple-value-bind (client server) (curve-pair)
+    (let* ((hello (first (zmtp::mechanism-start client)))
+           (client-cn (slot-value client 'zmtp::cn-secret))
+           (hello-key (slot-value client 'zmtp::hello-key))
+           (client-sk (slot-value client 'zmtp::secret-key))
+           (welcome (first (zmtp::mechanism-process server hello)))
+           (server-cn (slot-value server 'zmtp::cn-secret))
+           (cookie-key (slot-value server 'zmtp::cookie-key)))
+      (is (not (zeroed-p client-cn)))
+      (is (not (zeroed-p cookie-key)))
+      (is (null (slot-value server 'zmtp::secret-key)) "server long-term key dropped after WELCOME")
+      (let ((initiate (first (zmtp::mechanism-process client welcome))))
+        (is (zeroed-p client-cn))
+        (is (zeroed-p hello-key))
+        (is (zeroed-p client-sk))
+        (is (null (slot-value client 'zmtp::cn-secret)))
+        (is (null (slot-value client 'zmtp::secret-key)))
+        (let ((ready (first (zmtp::mechanism-process server initiate))))
+          (is (zeroed-p server-cn))
+          (is (zeroed-p cookie-key))
+          (is (null (slot-value server 'zmtp::cookie-key)))
+          (zmtp::mechanism-process client ready)))
+      ;; Messages still flow; then MECHANISM-WIPE zeroes the session keys.
+      (is (equalp (str "hi") (round-trip client server (str "hi"))))
+      (let ((precoms (list (slot-value client 'zmtp::precom) (slot-value server 'zmtp::precom))))
+        (zmtp::mechanism-wipe client)
+        (zmtp::mechanism-wipe server)
+        (zmtp::mechanism-wipe server)
+        (is (every #'zeroed-p precoms))
+        (is (null (slot-value server 'zmtp::precom)))))))
+
+(test curve-failed-handshake-wipes-secrets
+  (multiple-value-bind (pub sec) (curve-keypair)
+    (declare (ignore sec))
+    (multiple-value-bind (client server) (curve-pair :server-key pub)
+      (let* ((hello (first (zmtp::mechanism-start client)))
+             (cn (slot-value client 'zmtp::cn-secret))
+             (sk (slot-value client 'zmtp::secret-key)))
+        (signals zmtp:handshake-error (zmtp::mechanism-process server hello))
+        (is (null (slot-value server 'zmtp::secret-key)))
+        ;; The client fails on a WELCOME it cannot open.
+        (signals zmtp:handshake-error
+          (zmtp::mechanism-process client (zmtp::make-command "WELCOME" (zmtp::make-octets 160))))
+        (is (zeroed-p cn))
+        (is (zeroed-p sk))
+        (is (null (slot-value client 'zmtp::hello-key)))))))
+
+(test mechanism-wipe-spares-the-callers-keys
+  (let* ((secret (z85-decode *server-secret*))
+         (copy (copy-seq secret))
+         (server (zmtp::make-mechanism (options-fn :curve-server t :curve-secretkey secret)
+                                       :socket-type :router))
+         (client (mech :dealer :curve-serverkey *server-public*
+                               :curve-publickey *client-public* :curve-secretkey *client-secret*)))
+    (run-handshake client server)
+    (zmtp::mechanism-wipe server)
+    (is (equalp copy secret))))

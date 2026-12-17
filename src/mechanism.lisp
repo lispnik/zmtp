@@ -263,6 +263,40 @@ without a domain, as in libzmq."
 
 (defmethod mechanism-name ((m curve-mechanism)) "CURVE")
 
+(defun wipe (&rest arrays)
+  "Zero each non-NIL octet vector in ARRAYS."
+  (dolist (a arrays)
+    (when a (fill a 0))))
+
+(defgeneric mechanism-wipe (m)
+  (:documentation "Zero and drop the secret key material M holds.  Call once the
+connection is closed (the mechanism can no longer encode or decode); safe to call
+more than once.  Never touches arrays the user passed as socket options.")
+  (:method ((m mechanism)) nil))
+
+(defmethod mechanism-wipe ((m curve-mechanism))
+  (with-slots (secret-key cn-secret precom) m
+    (wipe secret-key cn-secret precom)
+    (setf secret-key nil cn-secret nil precom nil)))
+
+(defun drop-transient-secret (m)
+  "The handshake no longer needs our transient secret key: zero it."
+  (with-slots (cn-secret) m
+    (wipe cn-secret)
+    (setf cn-secret nil)))
+
+;;; A failed CURVE handshake leaves nothing secret behind.
+(defmethod mechanism-start :around ((m curve-mechanism))
+  (let ((ok nil))
+    (unwind-protect (multiple-value-prog1 (call-next-method) (setf ok t))
+      (unless ok (mechanism-wipe m)))))
+
+(defmethod mechanism-process :around ((m curve-mechanism) body)
+  (declare (ignore body))
+  (let ((ok nil))
+    (unwind-protect (multiple-value-prog1 (call-next-method) (setf ok t))
+      (unless ok (mechanism-wipe m)))))
+
 (defun next-short-nonce (m)
   (with-slots (send-nonce) m
     (when (>= send-nonce #xFFFFFFFFFFFFFFFF)
@@ -290,6 +324,16 @@ without a domain, as in libzmq."
 (defmethod mechanism-as-server-p ((m curve-client)) nil)
 (defmethod mechanism-as-server-p ((m curve-server)) t)
 
+(defmethod mechanism-wipe :after ((m curve-client))
+  (with-slots (hello-key) m
+    (wipe hello-key)
+    (setf hello-key nil)))
+
+(defmethod mechanism-wipe :after ((m curve-server))
+  (with-slots (cookie-key) m
+    (wipe cookie-key)
+    (setf cookie-key nil)))
+
 (defmethod mechanism-start ((m curve-client))
   (with-slots (cn-public cn-secret server-key hello-key state) m
     (make-transient-keys m)
@@ -309,14 +353,20 @@ without a domain, as in libzmq."
            (handshake-fail "Malformed WELCOME (~D octets)" (length data)))
          (let ((plain (secretbox-open (sub-octets data 16) (nonce "WELCOME-" (sub-octets data 0 16))
                                       hello-key)))
+           (wipe hello-key)
+           (setf hello-key nil)
            (unless plain
              (handshake-fail "Cannot open WELCOME box (wrong server key?)"))
            (setf cn-server (sub-octets plain 0 32)
                  cookie (sub-octets plain 32 128)
                  precom (box-beforenm cn-server cn-secret))
+           (drop-transient-secret m)
            (let* ((vouch-nonce (random-octets 16))
-                  (vouch-box (box (concat-octets cn-public server-key)
-                                  (nonce "VOUCH---" vouch-nonce) cn-server secret-key))
+                  (vouch-box (prog1 (box (concat-octets cn-public server-key)
+                                         (nonce "VOUCH---" vouch-nonce) cn-server secret-key)
+                               ;; The vouch is the long-term secret key's last use.
+                               (wipe secret-key)
+                               (setf secret-key nil)))
                   (plaintext (concat-octets public-key vouch-nonce vouch-box
                                             (encode-metadata (local-metadata m))))
                   (short (next-short-nonce m))
@@ -333,8 +383,7 @@ without a domain, as in libzmq."
              (handshake-fail "Cannot open READY box"))
            (setf peer-nonce (u64be short 0))
            (accept-peer-metadata m plain)
-           (setf state :done
-                 cn-secret nil)
+           (setf state :done)
            (values '() t))))
       (:done (handshake-fail "Unexpected command after CURVE handshake")))))
 
@@ -366,11 +415,16 @@ without a domain, as in libzmq."
                   (make-transient-keys m)
                   (setf cookie-key (random-octets 32))
                   (let* ((cookie-nonce (random-octets 16))
-                         (cookie-box (secretbox (concat-octets cn-client cn-secret)
-                                                (nonce "COOKIE--" cookie-nonce) cookie-key))
+                         (cookie-plain (concat-octets cn-client cn-secret))
+                         (cookie-box (prog1 (secretbox cookie-plain (nonce "COOKIE--" cookie-nonce)
+                                                       cookie-key)
+                                       (wipe cookie-plain)))
                          (welcome-nonce (random-octets 16))
                          (welcome-box (secretbox (concat-octets cn-public cookie-nonce cookie-box)
                                                  (nonce "WELCOME-" welcome-nonce) key)))
+                    ;; WELCOME is the long-term secret key's last use.
+                    (wipe secret-key)
+                    (setf secret-key nil)
                     (setf state :expect-initiate)
                     (values (list (make-command "WELCOME" welcome-nonce welcome-box)) nil)))
              (fill key 0)))))
@@ -378,10 +432,16 @@ without a domain, as in libzmq."
        (let ((data (expect-command body "INITIATE")))
          (unless (>= (length data) (+ 96 8 16 128))
            (handshake-fail "Malformed INITIATE"))
-         (let ((cookie (secretbox-open (sub-octets data 16 96)
-                                       (nonce "COOKIE--" (sub-octets data 0 16)) cookie-key)))
+         (let* ((cookie (secretbox-open (sub-octets data 16 96)
+                                        (nonce "COOKIE--" (sub-octets data 0 16)) cookie-key))
+                (valid (and cookie
+                            (= (length cookie) 64)
+                            (loop for i below 32
+                                  always (and (= (aref cookie i) (aref cn-client i))
+                                              (= (aref cookie (+ 32 i)) (aref cn-secret i)))))))
+           (wipe cookie-key cookie)
            (setf cookie-key nil)
-           (unless (and cookie (octets= cookie (concat-octets cn-client cn-secret)))
+           (unless valid
              (handshake-fail "Invalid INITIATE cookie"))
            (setf precom (box-beforenm cn-client cn-secret))
            (let* ((short (sub-octets data 96 104))
@@ -393,6 +453,7 @@ without a domain, as in libzmq."
                     (vouch (box-open (sub-octets plain 48 128)
                                      (nonce "VOUCH---" (sub-octets plain 32 48))
                                      client-key cn-secret)))
+               (drop-transient-secret m)
                (unless (and vouch (octets= vouch (concat-octets cn-client public-key)))
                  (handshake-fail "Invalid INITIATE vouch"))
                (setf peer-nonce (u64be short 0))
@@ -401,8 +462,7 @@ without a domain, as in libzmq."
                (let* ((ready-short (next-short-nonce m))
                       (ready-box (secretbox (encode-metadata (local-metadata m))
                                             (nonce "CurveZMQREADY---" ready-short) precom)))
-                 (setf state :done
-                       cn-secret nil)
+                 (setf state :done)
                  (values (list (make-command "READY" ready-short ready-box)) t)))))))
       (:done (handshake-fail "Unexpected command after CURVE handshake")))))
 
@@ -458,7 +518,8 @@ the 8-octet short nonce at SHORT[START]."
 (defun key-octets (key name)
   (cond ((null key) (error 'invalid-argument :message (format nil "CURVE option ~A not set" name)))
         ((and (stringp key) (= (length key) 40)) (z85-decode key))
-        ((= (length key) 32) (to-octets key))
+        ;; A copy, so that MECHANISM-WIPE never zeroes the caller's array.
+        ((= (length key) 32) (copy-seq (to-octets key)))
         (t (error 'invalid-argument :message (format nil "Bad CURVE key for ~A" name)))))
 
 (defun mechanism-option-name (options)

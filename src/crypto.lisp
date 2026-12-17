@@ -57,6 +57,7 @@ Used by tests to make handshakes deterministic.  NIL means Ironclad's OS PRNG.")
             do (let ((w (aref x word)))
                  (dotimes (k 4)
                    (setf (aref out (+ pos k)) (ldb (byte 8 (* 8 k)) w)))))
+      (fill x 0)
       out)))
 
 ;;; X25519
