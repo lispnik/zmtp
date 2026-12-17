@@ -177,3 +177,14 @@ Returns (values server-events client-events), each a list of event keywords."
     (run-handshake client server)
     (zmtp::mechanism-wipe server)
     (is (equalp copy secret))))
+
+;;; Strictness
+
+(test plain-client-rejects-welcome-with-a-body
+  (let ((client (mech :dealer :plain-username "u" :plain-password "p")))
+    (zmtp::mechanism-start client)
+    (signals zmtp:handshake-error
+      (zmtp::mechanism-process client (zmtp::make-command "WELCOME" (str "x")))))
+  (let ((client (mech :dealer :plain-username "u" :plain-password "p")))
+    (zmtp::mechanism-start client)
+    (is (= 1 (length (zmtp::mechanism-process client (zmtp::make-command "WELCOME")))))))

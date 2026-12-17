@@ -213,7 +213,9 @@ without a domain, as in libzmq."
   (with-slots (state) m
     (ecase state
       (:expect-welcome
-       (expect-command body "WELCOME")
+       ;; As in libzmq (ZMQ_PROTOCOL_ERROR_ZMTP_MALFORMED_COMMAND_WELCOME).
+       (unless (zerop (length (expect-command body "WELCOME")))
+         (handshake-fail "Malformed WELCOME: PLAIN's WELCOME has no body"))
        (setf state :expect-ready)
        (values (list (make-command "INITIATE" (encode-metadata (local-metadata m)))) nil))
       (:expect-ready
