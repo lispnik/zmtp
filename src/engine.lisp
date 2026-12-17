@@ -450,27 +450,30 @@ it has passed, the check acts on it, so the writer never spins on a stale deadli
 (defun engine-run (e)
   "Run the connection on the calling thread until it ends.  Returns T if the handshake completed."
   (let ((ctx (socket-context (engine-socket e))))
-    (engine-start-writer e ctx)
     (unwind-protect
          (handler-case
-             (if (engine-raw-p e)
-                 (progn
-                   (engine-attach e)
-                   (engine-raw-notify e)
-                   (engine-raw-read-loop e))
-                 (progn
-                   (handler-case (engine-handshake e)
-                     (error (c)
-                       (engine-event e (typecase c
-                                         (handshake-error (if (handshake-error-auth c)
-                                                              :handshake-failed-auth
-                                                              :handshake-failed-protocol))
-                                         (protocol-error :handshake-failed-protocol)
-                                         (t :handshake-failed-no-detail)))
-                       (error c)))
-                   (engine-attach e)
-                   (engine-event e :handshake-succeeded)
-                   (engine-read-loop e)))
+             (progn
+               ;; Inside the cleanup's reach: if the thread can't be made, the
+               ;; connection's fds are still closed.
+               (engine-start-writer e ctx)
+               (if (engine-raw-p e)
+                   (progn
+                     (engine-attach e)
+                     (engine-raw-notify e)
+                     (engine-raw-read-loop e))
+                   (progn
+                     (handler-case (engine-handshake e)
+                       (error (c)
+                         (engine-event e (typecase c
+                                           (handshake-error (if (handshake-error-auth c)
+                                                                :handshake-failed-auth
+                                                                :handshake-failed-protocol))
+                                           (protocol-error :handshake-failed-protocol)
+                                           (t :handshake-failed-no-detail)))
+                         (error c)))
+                     (engine-attach e)
+                     (engine-event e :handshake-succeeded)
+                     (engine-read-loop e))))
            (end-of-file () nil)
            (error (c) (debug-log "reader: ~A" c)))
       (engine-stop e)

@@ -198,3 +198,35 @@
                (let ((msg (recv pair)))
                  (is (equalp body msg))))
           (close-raw-stream st))))))
+
+;;; Teardown
+
+(defmacro with-redefined-function ((name replacement) &body body)
+  "Run BODY with the global function NAME replaced by REPLACEMENT, a function
+of the original and NAME's arguments."
+  (let ((orig (gensym "ORIG")))
+    `(let ((,orig (fdefinition ',name)))
+       (unwind-protect
+            (progn (setf (fdefinition ',name)
+                         (lambda (&rest args) (apply ,replacement ,orig args)))
+                   ,@body)
+         (setf (fdefinition ',name) ,orig)))))
+
+(test writer-thread-failure-closes-the-connection
+  ;; If the writer thread can't be started, the accepted connection is closed
+  ;; (its fds used to leak, and the peer waited forever).
+  (with-ctx ()
+    (let* ((pair (sock :pair)) (ep (bind-fresh pair :tcp)))
+      (with-redefined-function (zmtp::context-spawn
+                                (lambda (orig ctx name fn)
+                                  (if (search "writer" name)
+                                      (error "Simulated thread creation failure")
+                                      (funcall orig ctx name fn))))
+        (multiple-value-bind (st raw) (raw-tcp-client ep)
+          (unwind-protect
+               (progn
+                 (let ((closed (read-available-p raw 2000)))
+                   (is-true closed "the connection was closed")
+                   (when closed
+                     (is (null (read-byte st nil nil))))))
+            (close-raw-stream st)))))))
