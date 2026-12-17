@@ -519,7 +519,7 @@ Rough figures on one machine (Apple silicon; `bench/throughput.lisp`,
   Windows is not supported: the library uses POSIX sockets, `poll` and pipes.
 - The benchmark figures above are SBCL's. On CCL and ECL, as measured on the same
   machine, messages over TCP run at roughly a quarter of SBCL's rate, a CURVE connect
-  takes 45 to 70 ms instead of about 3 ms (X25519 does 16-bit limb arithmetic there),
+  takes about 20 ms instead of about 3 ms (X25519 does 16-bit limb arithmetic there),
   and CURVE encryption of large messages is slowest on CCL, where Ironclad's
   XSalsa20 and Poly1305 run several times slower than on SBCL or ECL.
 - Host name lookup blocks the connecting thread (not the caller of `connect`), and a
