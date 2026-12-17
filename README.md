@@ -110,13 +110,13 @@ them with `run-all` (CI runs them too):
 | `bind s endpoint` → resolved endpoint | `tcp://host:port`, `tcp://*:*`, `tcp://[::1]:port`, `tcp://[fe80::1%en0]:port`, `ipc:///path`, `inproc://name` |
 | `connect`, `unbind`, `disconnect` | `connect` returns at once; messages queue and the socket reconnects in the background, trying each address of a host name in turn |
 | `send s data &key more dontwait`, `recv s &key dontwait` → `(values octets more-p)` | data: octet vector, string (UTF-8) or NIL. Octet vectors are not copied (zero-copy): don't modify one after sending it. Over inproc the receivers get that same array, shared by every subscriber of a PUB, so treat received arrays as read-only there |
-| `send-multipart`, `recv-multipart`, `recv-string` | |
+| `send-multipart`, `recv-multipart`, `recv-string` | `send-multipart` is all or nothing: after an error nothing of the message is left behind |
 | `recv-into s buffer &key start end dontwait` → `(values size more-p)` | like `zmq_recv`: copies the next frame into your octet vector so you can reuse one buffer. SIZE is the frame's full length; a longer frame is truncated to fit. (The library still allocates each frame as it arrives, as libzmq does internally.) |
 | `message-property s name` → string or NIL, `message-metadata s` → alist | properties of the message last received on `s` (like `zmq_msg_gets`); see below |
 | `subscribe`, `unsubscribe` | SUB/XSUB |
 | `socket-option s key`, `(setf socket-option)` | see below |
-| `poll items &key timeout` | items: `((socket :pollin :pollout) (fd :pollin :pollout :pollerr) ...)`; an integer is a raw file descriptor |
-| `proxy frontend backend &key capture control` | runs until context termination, or until `TERMINATE` arrives on `control` (returns `:terminated`); see below |
+| `poll items &key timeout` | items: `((socket :pollin :pollout) (fd :pollin :pollout :pollerr) ...)`; an integer is a raw file descriptor; signals `socket-closed` if a socket is closed |
+| `proxy frontend backend &key capture control` | runs until context termination, one of its sockets is closed, or until `TERMINATE` arrives on `control` (returns `:terminated`); see below |
 | `socket-monitor s endpoint &key events`, `recv-event monitor` → `(values event value endpoint)` | connection events on an `inproc://` endpoint; see below |
 | `curve-keypair`, `curve-public`, `z85-encode`, `z85-decode` | |
 | `has capability` → boolean | like `zmq_has`: `(zmtp:has :curve)` → T, `(zmtp:has "draft")` → NIL. Also `:plain`, `:stream`, `:socks`, and the OS-dependent `:bindtodevice`, `:ipc-filter`, `:ipc-filter-pid`, `:tcp-maxrt`, `:tcp-keepalive-tuning`, `:nonblocking-connect`, `:ipv6-scope`. A second value NIL means the name is unknown |

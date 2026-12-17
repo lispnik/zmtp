@@ -122,3 +122,58 @@
         (is (string= "to-y" (recv-string a2)))
         (send a2 "from-y")
         (is (equalp (list (str "Y") (str "from-y")) (recv-multipart router)))))))
+
+;;; Proxy and closed sockets
+
+(test poll-signals-socket-closed
+  (with-ctx ()
+    (let ((a (sock :pull)) (b (sock :pull)))
+      (close a)
+      (signals zmtp:socket-closed (poll (list (cons a '(:pollin))) :timeout 0))
+      ;; Closed while a poll waits on it: the poll ends instead of waiting forever.
+      (let* ((outcome :waiting)
+             (thread (bt2:make-thread
+                      (lambda ()
+                        (setf outcome (handler-case (poll (list (cons b '(:pollin))))
+                                        (zmtp:socket-closed () :closed))))
+                      :name "poller")))
+        (settle)
+        (close b)
+        (is-true (zmtp::join-thread-within thread 3) "the poll returns")
+        (is (eq :closed outcome))))))
+
+(test proxy-returns-when-a-socket-is-closed
+  (with-ctx ()
+    (let* ((front (sock :router)) (back (sock :dealer))
+           (result :running)
+           (thread (bt2:make-thread (lambda () (setf result (proxy front back))) :name "proxy")))
+      (bind-fresh front :inproc)
+      (bind-fresh back :inproc)
+      (settle)
+      (close back)
+      (is-true (zmtp::join-thread-within thread 3) "the proxy returns")
+      (is (null result)))))
+
+(test proxy-blocked-destination-does-not-block-control
+  (with-ctx ()
+    ;; No :sndtimeo: a send to a PUSH without peers would wait forever.
+    (let* ((front (make-socket *ctx* :pull :linger 0)) (front-ep (bind-fresh front :inproc))
+           (back (make-socket *ctx* :push :linger 0))
+           (control (sock :pair)) (control-ep (bind-fresh control :inproc))
+           (producer (sock :push)) (steer (sock :pair))
+           (result :running))
+      (bind-fresh back :inproc)
+      (connect producer front-ep)
+      (connect steer control-ep)
+      (let ((thread (bt2:make-thread
+                     (lambda () (setf result (proxy front back :control control)))
+                     :name "proxy")))
+        (send producer "stuck")
+        (settle)
+        (send steer "STATISTICS")
+        (is (= 8 (length (recv-multipart steer))) "control is still served")
+        (send steer "TERMINATE")
+        (is-true (zmtp::join-thread-within thread 3) "the proxy returns")
+        (is (eq :terminated result))
+        ;; The message waits on the frontend instead.
+        (is (string= "stuck" (recv-string front)))))))

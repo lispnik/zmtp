@@ -102,8 +102,10 @@ simply be repeated.  Frames already given to SEND with :MORE go in front."
 ;;; Poll
 
 (defun socket-ready-events (s events)
+  "Which of EVENTS S is ready for.  Signals SOCKET-CLOSED for a closed socket (as
+zmq_poll fails with ENOTSOCK), so a poll on it cannot wait forever."
   (with-socket-lock (s)
-    (cond ((socket-closed-p s) '())
+    (cond ((socket-closed-p s) (zerror 'socket-closed "Polling a closed socket"))
           (t (append (and (member :pollin events)
                           (or (socket-recv-pending s) (xhas-in s))
                           '(:pollin))
@@ -114,7 +116,8 @@ simply be repeated.  Frames already given to SEND with :MORE go in front."
 descriptor (an integer) and events a list of :pollin, :pollout and, for file
 descriptors, :pollerr.  Waits up to TIMEOUT ms (-1 = forever) for any to become
 ready.  Returns a list of (socket-or-fd . ready-events) for the ready items (NIL
-on timeout)."
+on timeout).  Signals SOCKET-CLOSED if one of the sockets is or gets closed, and
+TERMINATED if its context is terminated."
   (let ((psig (make-signaler "poller"))
         (deadline (deadline-after timeout))
         (sockets (loop for (x) in items unless (integerp x) collect x))
@@ -244,6 +247,20 @@ that asks the handler bound at inproc://zeromq.zap.01, else NIL (accept)."
     (incf (getf (car stats) out-key 0))
     (incf (getf (cdr stats) out-key 0) bytes)))
 
+(defun proxy-poll-items (frontend backend)
+  "Poll items for PROXY: a socket is read only while the other one can take a
+message (as libzmq's proxy forwards only to a writable socket), so a blocked
+destination does not block the proxy; meanwhile the proxy waits for that socket
+to become writable instead."
+  (if (eq frontend backend)
+      (list (cons frontend (and (socket-ready-events frontend '(:pollout)) '(:pollin))))
+      (let ((front-writable (socket-ready-events frontend '(:pollout)))
+            (back-writable (socket-ready-events backend '(:pollout))))
+        (list (cons frontend (append (and back-writable '(:pollin))
+                                     (and (not front-writable) '(:pollout))))
+              (cons backend (append (and front-writable '(:pollin))
+                                    (and (not back-writable) '(:pollout))))))))
+
 (defun proxy-statistics (stats)
   "libzmq's STATISTICS reply: 8 frames of 64-bit host-order (little-endian here)
 counts: frontend messages in, bytes in, messages out, bytes out, then the same
@@ -256,7 +273,9 @@ for the backend."
 (defun proxy (frontend backend &key capture control)
   "Shuttle messages between FRONTEND and BACKEND until the context is terminated
 (TERMINATED is signalled), a socket is closed, or CONTROL says TERMINATE.
-CAPTURE, if given, receives a copy of every message.  CONTROL, if given, makes
+A message is only taken from one socket when the other can take it (as in
+libzmq), so a destination at its high-water mark or without peers holds up only
+that direction.  CAPTURE, if given, receives a copy of every message.  CONTROL, if given, makes
 the proxy steerable (zmq_proxy_steerable): messages \"PAUSE\", \"RESUME\",
 \"TERMINATE\" and \"STATISTICS\" on it; STATISTICS is answered on CONTROL (so it
 can be a REP) with 8 frames of 64-bit little-endian counts.  Returns :terminated
@@ -267,8 +286,7 @@ when stopped through CONTROL, else NIL."
         (paused nil))
     (handler-case
         (loop
-          (let ((items (append (unless paused
-                                 (list (cons frontend '(:pollin)) (cons backend '(:pollin))))
+          (let ((items (append (unless paused (proxy-poll-items frontend backend))
                                (and control (list (cons control '(:pollin)))))))
             (dolist (ready (poll items))
               (let ((s (car ready)))
@@ -280,7 +298,7 @@ when stopped through CONTROL, else NIL."
                                ((string= command "STATISTICS")
                                 (send-multipart control (proxy-statistics stats)))
                                (t (debug-log "proxy: unknown control command ~S" command)))))
-                      (paused)
+                      ((or paused (not (member :pollin (cdr ready)))))
                       ((eq s frontend)
                        (forward-message frontend backend capture stats :frontend-in :backend-out))
                       (t
