@@ -3,4 +3,4 @@ ocicl/
 systems.csv
 .venv/
 __pycache__/
-.agent-shell/
+.agent-shell/.DS_Store
