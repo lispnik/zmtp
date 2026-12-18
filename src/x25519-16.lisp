@@ -90,10 +90,12 @@
 (defun gf-cswap (p q bit)
   "Swap P and Q if BIT is 1, without branching on BIT."
   (declare (type gf p q) (type (integer 0 1) bit) (optimize (speed 3) (safety 0) (debug 0)))
+  ;; MASK and the LOGXOR are declared FIXNUM (not (INTEGER -1 0) and nothing):
+  ;; ECL 24 compiles LOGAND to a call of its generic ECL_BOOLE otherwise.
   (let ((mask (- bit)))
-    (declare (type (integer -1 0) mask))
+    (declare (type fixnum mask))
     (gf-loop (i)
-      (let ((x (logand mask (logxor (gref p i) (gref q i)))))
+      (let ((x (logand mask (the fixnum (logxor (gref p i) (gref q i))))))
         (declare (type fixnum x))
         (setf (gref p i) (logxor (gref p i) x)
               (gref q i) (logxor (gref q i) x))))))
